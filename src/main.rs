@@ -25,6 +25,7 @@ use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::TrayIcon;
 
+use app::icon;
 use app::menu::{pretty_hotkey, Action, AppMenu, RECENT_NOTES};
 use app_state::AppState;
 use config::{Config, OutputMode};
@@ -302,8 +303,8 @@ struct App {
     cfg_mtime: Option<SystemTime>,
     menu: AppMenu,
     tray: Option<TrayIcon>,
-    /// Whether the menubar currently shows text next to the icon.
-    title_shown: bool,
+    /// Whether the menubar shows the recording icon.
+    recording_icon: bool,
 
     state: Arc<Mutex<AppState>>,
     recording: Option<ActiveRecording>,
@@ -432,7 +433,7 @@ fn run() -> anyhow::Result<()> {
         cfg_mtime,
         tray: Some(menu.build_tray()?),
         menu,
-        title_shown: false,
+        recording_icon: false,
         state,
         recording: None,
         current_event,
@@ -991,7 +992,7 @@ impl App {
         let processing = self.processing_line();
         self.menu.set_capture_enabled(self.recording.is_none());
 
-        let (title, status) = match &self.recording {
+        let status = match &self.recording {
             Some(active) => {
                 let timer = mmss(active.session.started_at.elapsed().as_secs());
                 self.menu.toggle.set_text(format!("Detener — {timer}"));
@@ -1005,44 +1006,37 @@ impl App {
                 if let Some(p) = &processing {
                     status.push_str(&format!(" · {}", p.to_lowercase()));
                 }
-                (Some(format!(" {timer}")), status)
+                status
             }
             None => {
                 self.menu.toggle.set_text("Empezar reunión");
-                let title = processing.as_ref().map(|_| match &self.in_progress {
-                    Some(InProgress { stage: Stage::Transcribing { percent }, .. }) => {
-                        format!(" {percent}%")
-                    }
-                    _ => " …".to_string(),
-                });
-                let status = processing.unwrap_or_else(|| match &self.hotkey_label {
+                processing.unwrap_or_else(|| match &self.hotkey_label {
                     Some(keys) => format!("Listo para grabar · {keys}"),
                     None => "Listo para grabar".to_string(),
-                });
-                (title, status)
+                })
             }
         };
         self.menu.status.set_text(&status);
 
-        match title {
-            Some(title) => {
-                if let Some(tray) = self.tray.as_ref() {
-                    tray.set_title(Some(title));
-                    let _ = tray.set_tooltip(Some(status));
+        // Icon only, never a title: text next to it widens the item, and a
+        // wide item is the first one a full menubar hides. Swapping the image
+        // also keeps the same NSStatusItem — recreating it (the only way to
+        // clear a title in tray-icon 0.19) put it at the far left, where it
+        // was hidden for good. The timer and the stage live in the menu.
+        let recording = self.recording.is_some();
+        if let Some(tray) = self.tray.as_ref() {
+            if recording != self.recording_icon {
+                let icon = if recording {
+                    icon::build_recording_icon()
+                } else {
+                    icon::build_idle_icon()
+                };
+                if let Err(e) = tray.set_icon_with_as_template(Some(icon), true) {
+                    eprintln!("[stt-md] failed to swap the tray icon: {e:?}");
                 }
-                self.title_shown = true;
+                self.recording_icon = recording;
             }
-            // tray-icon 0.19 on macOS has no working way to clear a title
-            // once set; only recreating the NSStatusItem does.
-            None if self.title_shown => {
-                self.title_shown = false;
-                self.tray.take();
-                match self.menu.build_tray() {
-                    Ok(tray) => self.tray = Some(tray),
-                    Err(e) => eprintln!("[stt-md] failed to rebuild tray: {e:?}"),
-                }
-            }
-            None => {}
+            let _ = tray.set_tooltip(Some(status));
         }
     }
 
