@@ -23,6 +23,8 @@ pub enum Action {
     Toggle,
     SetCaptureMode(CaptureMode),
     OpenNote(PathBuf),
+    /// Show a file in Finder. Only the window asks for it.
+    Reveal(PathBuf),
     Retry(Job),
     ShowNotesFolder,
     EditConfig,

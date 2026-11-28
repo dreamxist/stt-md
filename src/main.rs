@@ -29,7 +29,7 @@ use tray_icon::TrayIcon;
 
 use app::icon;
 use app::menu::{pretty_hotkey, Action, AppMenu, RECENT_NOTES};
-use app::window::{AppWindow, PageFailed, PageNote, PageState, UiCommand};
+use app::window::{AppWindow, PageFailed, PageNote, PageState, Pill, UiCommand};
 use app_state::AppState;
 use config::{Config, OutputMode};
 use history::HistoryEntry;
@@ -49,6 +49,10 @@ const REDRAW: Duration = Duration::from_millis(900);
 /// only there for the clock in the menubar and the periodic checks.
 const TICK_BUSY: Duration = Duration::from_millis(500);
 const TICK_IDLE: Duration = Duration::from_secs(2);
+/// While a level meter is on screen.
+const TICK_METER: Duration = Duration::from_millis(100);
+/// How many notes the window lists; the menu shows the first few of them.
+const WINDOW_NOTES: usize = 60;
 const CONFIG_CHECK: Duration = Duration::from_secs(2);
 const SPEND_REFRESH: Duration = Duration::from_secs(60);
 
@@ -349,6 +353,8 @@ struct App {
 
     /// The app window, while it is open.
     window: Option<AppWindow>,
+    /// The floating pill, while it is up; see `Config::recording_pill`.
+    pill: Option<Pill>,
     ui_tx: Sender<String>,
     ui_rx: Receiver<String>,
     /// Wakes the loop from the page's message handler.
@@ -359,6 +365,9 @@ struct App {
     close_window: bool,
     /// The notes the page was last given, so `note:<i>` finds its path.
     recent: Vec<HistoryEntry>,
+    /// The same notes as the page gets them, read from disk when the list
+    /// changes rather than on every redraw.
+    page_notes: Vec<PageNote>,
     /// What the Resumen and Ajustes items say, kept for the window: reading
     /// the Keychain or sizing a folder on every redraw would be wasteful.
     summary_text: String,
@@ -499,6 +508,8 @@ fn run() -> anyhow::Result<()> {
         key_tx,
         key_rx,
         window: None,
+        pill: None,
+        page_notes: Vec::new(),
         ui_tx,
         ui_rx,
         proxy,
@@ -550,7 +561,13 @@ fn run() -> anyhow::Result<()> {
             *control_flow = ControlFlow::Exit;
             return;
         }
-        let sleep = if app.is_busy() { TICK_BUSY } else { TICK_IDLE };
+        let sleep = if app.has_meter() {
+            TICK_METER
+        } else if app.is_busy() {
+            TICK_BUSY
+        } else {
+            TICK_IDLE
+        };
         *control_flow = ControlFlow::WaitUntil(Instant::now() + sleep);
     });
 }
@@ -634,6 +651,8 @@ impl App {
         if std::mem::take(&mut self.open_window) {
             self.show_window(target);
         }
+        self.sync_pill(target);
+        self.push_level();
 
         self.watch_recording();
 
@@ -657,6 +676,50 @@ impl App {
         false
     }
 
+    /// Recording with the window or the pill showing the microphone level.
+    fn has_meter(&self) -> bool {
+        self.recording.is_some() && (self.window.is_some() || self.pill.is_some())
+    }
+
+    fn push_level(&self) {
+        let Some(active) = self.recording.as_ref() else {
+            return;
+        };
+        let level = active.session.mic_level();
+        if let Some(window) = &self.window {
+            window.level(level);
+        }
+        if let Some(pill) = &self.pill {
+            pill.level(level);
+        }
+    }
+
+    /// The pill is up while recording with the window closed, when the
+    /// config asks for it.
+    fn sync_pill(&mut self, target: &EventLoopWindowTarget<()>) {
+        let wanted =
+            self.recording.is_some() && self.window.is_none() && self.config().recording_pill;
+        if !wanted {
+            self.pill = None;
+            return;
+        }
+        if self.pill.is_some() {
+            return;
+        }
+        let (tx, proxy) = (self.ui_tx.clone(), self.proxy.clone());
+        let opened = Pill::open(target, move |message| {
+            let _ = tx.send(message);
+            let _ = proxy.send_event(());
+        });
+        match opened {
+            Ok(pill) => {
+                pill.push(&self.page_state());
+                self.pill = Some(pill);
+            }
+            Err(e) => eprintln!("[stt-md] could not open the recording pill: {e:#}"),
+        }
+    }
+
     /// Recording, or with meetings still to turn into notes.
     fn is_busy(&self) -> bool {
         self.recording.is_some() || self.queued > 0
@@ -670,6 +733,9 @@ impl App {
             Action::Toggle => self.toggle(),
             Action::SetCaptureMode(mode) => self.set_capture_mode(mode),
             Action::OpenNote(path) => open_note(&path, &cfg),
+            Action::Reveal(path) => {
+                let _ = Command::new("open").arg("-R").arg(path).status();
+            }
             Action::Retry(job) => self.retry(job),
             Action::ShowNotesFolder => open(cfg.notes_root()),
             Action::EditConfig => {
@@ -708,6 +774,15 @@ impl App {
         match command {
             UiCommand::Ready => {}
             UiCommand::Close => self.close_window = true,
+            // The window and the pill are never up together.
+            UiCommand::Drag => {
+                match (&self.window, &self.pill) {
+                    (Some(window), _) => window.drag(),
+                    (None, Some(pill)) => pill.drag(),
+                    (None, None) => {}
+                }
+                return false;
+            }
             command => {
                 if let Some(action) = command.action(&self.recent, &self.failed)
                     && self.handle(action)
@@ -727,7 +802,8 @@ impl App {
         // whatever is in front and has no Dock icon or Cmd-Tab entry to find
         // it by.
         target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
-        if self.window.is_none() {
+        let opening = self.window.is_none();
+        if opening {
             let (tx, proxy) = (self.ui_tx.clone(), self.proxy.clone());
             let opened = AppWindow::open(target, move |message| {
                 let _ = tx.send(message);
@@ -743,14 +819,18 @@ impl App {
             }
         }
         if let Some(window) = &self.window {
-            window.focus();
+            window.present();
+            if opening {
+                println!("[stt-md] window opened: {}", window.frame_line());
+            }
         }
         self.redraw();
     }
 
     /// Closes the window; the app goes back to living in the menubar only.
     fn hide_window(&mut self, target: &EventLoopWindowTarget<()>) {
-        if self.window.take().is_some() {
+        if let Some(window) = self.window.take() {
+            window.save_size();
             target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
         }
     }
@@ -758,6 +838,9 @@ impl App {
     fn close_requested(&mut self, id: WindowId) {
         if self.window.as_ref().is_some_and(|w| w.id() == id) {
             self.close_window = true;
+        }
+        if self.pill.as_ref().is_some_and(|p| p.id() == id) {
+            self.pill = None;
         }
     }
 
@@ -1126,7 +1209,10 @@ impl App {
             );
         }
         let _ = std::fs::remove_file(paths::socket_path());
-        self.window.take();
+        if let Some(window) = self.window.take() {
+            window.save_size();
+        }
+        self.pill.take();
         self.tray.take();
         logging::drain();
     }
@@ -1193,14 +1279,21 @@ impl App {
             }
             let _ = tray.set_tooltip(Some(status));
         }
-        if let Some(window) = &self.window {
-            window.push(&self.page_state());
+        if self.window.is_some() || self.pill.is_some() {
+            let state = self.page_state();
+            if let Some(window) = &self.window {
+                window.push(&state);
+            }
+            if let Some(pill) = &self.pill {
+                pill.push(&state);
+            }
         }
     }
 
     /// What the window shows: the same facts as the menu.
     fn page_state(&self) -> PageState {
         let active = self.recording.as_ref();
+        let cfg = self.config();
         PageState {
             version: env!("CARGO_PKG_VERSION"),
             recording: active.is_some(),
@@ -1213,11 +1306,15 @@ impl App {
             video_supported: self.video_supported,
             processing: self.processing_line(),
             failed: self.failed.iter().map(PageFailed::from).collect(),
-            recent: self.recent.iter().map(PageNote::from).collect(),
+            recent: self.page_notes.clone(),
             summary: self.summary_text.clone(),
             spend: self.spend_text.clone(),
             has_key: self.has_key,
             recordings: self.recordings_text.clone(),
+            level: active.map_or(0.0, |a| a.session.mic_level()),
+            pill: cfg.recording_pill,
+            keep_days: cfg.keep_recordings_days,
+            notes_dir: cfg.notes_root().display().to_string(),
         }
     }
 
@@ -1256,8 +1353,10 @@ impl App {
     }
 
     fn refresh_recent(&mut self) {
-        self.recent = history::recent(RECENT_NOTES);
-        self.menu.set_recent(&self.recent);
+        self.recent = history::recent(WINDOW_NOTES);
+        let recordings = paths::recordings_dir();
+        self.page_notes = self.recent.iter().map(|e| PageNote::read(e, &recordings)).collect();
+        self.menu.set_recent(&self.recent[..self.recent.len().min(RECENT_NOTES)]);
     }
 
     fn refresh_failed(&mut self) {

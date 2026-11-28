@@ -73,7 +73,7 @@ impl RestartBackoff {
         self.restarted_at = Some(now);
     }
 }
-use wav_writer::{LastVoice, WavSink};
+use wav_writer::{LastVoice, Level, WavSink};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -186,6 +186,7 @@ pub struct RecordingSession {
     mic_wav: WavSink,
     sys_wav: Option<WavSink>,
     last_voice: LastVoice,
+    mic_level: Level,
     video: Option<ScreenVideoCapture>,
     /// How far into the audio the video started; the soundtrack added to the
     /// mp4 skips that much so image and sound line up.
@@ -218,7 +219,15 @@ impl RecordingSession {
         let mic = MicCapture::start(tx)?;
         let path = paths::recordings_dir().join(format!("{}.wav", timestamp_base()));
         let last_voice: LastVoice = Arc::new(Mutex::new(Instant::now()));
-        let mic_wav = WavSink::spawn(rx, mic.sample_rate, mic.channels, path, last_voice.clone())?;
+        let mic_level = Level::default();
+        let mic_wav = WavSink::spawn_metered(
+            rx,
+            mic.sample_rate,
+            mic.channels,
+            path,
+            last_voice.clone(),
+            mic_level.clone(),
+        )?;
         Ok(Self {
             started_at: Instant::now(),
             source: AudioSource::MicOnly,
@@ -227,6 +236,7 @@ impl RecordingSession {
             mic_wav,
             sys_wav: None,
             last_voice,
+            mic_level,
             video: None,
             video_offset: Duration::ZERO,
         })
@@ -258,12 +268,14 @@ impl RecordingSession {
         let sys_path = paths::recordings_dir().join(format!("{base}-sys.wav"));
 
         let last_voice: LastVoice = Arc::new(Mutex::new(Instant::now()));
-        let mic_wav = WavSink::spawn(
+        let mic_level = Level::default();
+        let mic_wav = WavSink::spawn_metered(
             mic_rx,
             mic.sample_rate,
             mic.channels,
             mic_path,
             last_voice.clone(),
+            mic_level.clone(),
         )?;
         let sys_wav = WavSink::spawn(
             sys_rx,
@@ -281,6 +293,7 @@ impl RecordingSession {
             mic_wav,
             sys_wav: Some(sys_wav),
             last_voice,
+            mic_level,
             video: None,
             video_offset: Duration::ZERO,
         })
@@ -318,6 +331,11 @@ impl RecordingSession {
 
     pub fn video_offset_ms(&self) -> u64 {
         self.video_offset.as_millis() as u64
+    }
+
+    /// How loud the microphone is right now (RMS, 0 to 1), for a meter.
+    pub fn mic_level(&self) -> f32 {
+        self.mic_level.get()
     }
 
     /// How long neither the mic nor the system audio has carried voice.

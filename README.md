@@ -43,14 +43,25 @@ A 3 MB macOS menubar app that turns your meetings into structured Markdown notes
 
 ## La ventana
 
-Además del menú, stt-md tiene una ventana que muestra lo mismo con más espacio y desde la que se hace todo lo que hace el menú: empezar y detener, elegir entre audio y audio + pantalla, abrir las notas recientes, reintentar una reunión sin procesar, y los ajustes (API key, `config.toml`, log, grabaciones).
+Además del menú, stt-md tiene una ventana de escritorio (860×600, con barra lateral) desde la que se hace todo lo que hace el menú:
 
-- **Abrirla:** «Abrir ventana de stt-md» en el menú, `stt-md show` desde una terminal, o abrir stt-md otra vez desde Spotlight, Finder o el Launchpad mientras ya está corriendo.
+- **Inicio:** el botón de grabar al centro, el modo (Solo audio / Audio + pantalla), el atajo global, el reloj y el nivel del micrófono en vivo.
+- **Notas:** el historial con buscador; cada fila tiene título, fecha, duración y la primera línea del resumen. A la derecha, el resumen y botones para abrir la nota, mostrarla en su carpeta y mostrar la grabación.
+- **Grabaciones:** cuánto ocupa la carpeta, lo que está en proceso y las reuniones sin procesar, con «Reintentar».
+- **Resumen y gasto:** el modelo que resume, la API key y el gasto del mes.
+- **Configuración:** filas agrupadas para el modo de captura, la API key, la carpeta de notas, `config.toml` y el log.
+
+Cómo se comporta:
+
+- **Abrirla:** «Abrir ventana de stt-md» en el menú, `stt-md show` desde una terminal, o abrir stt-md otra vez desde Spotlight, Finder o el Launchpad mientras ya está corriendo. Se abre centrada en la pantalla donde está el puntero, con el tamaño que tenía la última vez, y deja una línea `window opened: …` en el log con su posición final.
 - **Mientras está abierta** la app aparece en el Dock y en Cmd-Tab. Al cerrarla (botón rojo o ⌘W) vuelve a vivir solo en la menubar; la grabación y la cola siguen igual.
 - **Al iniciar sesión no se abre:** el arranque automático deja solo el ícono de la menubar.
 - **Salir** desde la ventana (o con ⌘Q) hace lo mismo que «Salir» en el menú: lo que se esté grabando queda en cola.
+- **Teclado:** ⌘1 a ⌘5 cambian de sección y ⌘F busca en las notas.
 
-La ventana usa la paleta ZUPAL (Cal, Bruma, Piedra, Liquen, Niebla, Ceniza, Grafito) y es una sola página HTML (`src/app/ui/index.html`) dentro del WebKit del sistema.
+Con `recording_pill = true` en `config.toml`, mientras se graba con la ventana cerrada aparece una píldora flotante, siempre encima, con el reloj, el nivel y un botón para detener; doble clic en ella abre la ventana.
+
+La ventana usa la paleta ZUPAL (Cal, Bruma, Piedra, Liquen, Niebla, Ceniza, Grafito) y son dos páginas HTML (`src/app/ui/index.html` y `pill.html`) dentro del WebKit del sistema.
 
 ### El ícono
 
@@ -236,6 +247,7 @@ With video, the main display is recorded to `<ts>.mp4` next to the WAVs: HEVC en
 ```toml
 auto_stop_silence_min = 15   # default; 0 disables it
 # keep_recordings_days = 30  # default: keep every WAV forever
+# recording_pill = true      # default false: floating pill while recording with the window closed
 ```
 
 A recording with no voice on either track for `auto_stop_silence_min` minutes stops by itself and its note is processed; the duration ends at the last voice. A reminder comes first, at 5 minutes. `keep_recordings_days` deletes old WAVs (an hour of meeting is about 500 MB); recordings still waiting to become a note are never deleted.

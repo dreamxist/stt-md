@@ -99,6 +99,11 @@ pub struct Config {
     /// meeting is about 500 MB).
     #[serde(default)]
     pub keep_recordings_days: Option<u32>,
+
+    /// While recording with the app window closed, show a small floating
+    /// pill with the timer, the input level and a stop button.
+    #[serde(default)]
+    pub recording_pill: bool,
 }
 
 fn default_true() -> bool {
@@ -159,6 +164,7 @@ impl Default for Config {
             hotkey: default_hotkey(),
             auto_stop_silence_min: default_auto_stop_silence_min(),
             keep_recordings_days: None,
+            recording_pill: false,
         }
     }
 }
@@ -291,6 +297,7 @@ whisper_model_filename = "ggml-large-v3-turbo.bin"
         assert_eq!(cfg.hotkey, "ctrl+alt+cmd+r");
         assert_eq!(cfg.auto_stop_silence_min, 15);
         assert_eq!(cfg.keep_recordings_days, None);
+        assert!(!cfg.recording_pill);
     }
 
     #[test]
