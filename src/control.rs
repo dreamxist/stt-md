@@ -11,12 +11,16 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+
+use crate::recording::CaptureMode;
 use crossbeam_channel::{bounded, Sender};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    Start,
+    /// `start --video` / `start --audio` pick the mode for this recording;
+    /// a bare `start` uses the one chosen in the menu.
+    Start(Option<CaptureMode>),
     Stop,
     Toggle,
     Status,
@@ -26,9 +30,25 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn parse(word: &str) -> Option<Self> {
-        match word.trim() {
-            "start" => Some(Self::Start),
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        let word = words.next().unwrap_or("");
+        let flag = words.next();
+        if words.next().is_some() {
+            return None;
+        }
+        if word == "start" {
+            return match flag {
+                None => Some(Self::Start(None)),
+                Some("--video") => Some(Self::Start(Some(CaptureMode::AudioVideo))),
+                Some("--audio") => Some(Self::Start(Some(CaptureMode::Audio))),
+                Some(_) => None,
+            };
+        }
+        if flag.is_some() {
+            return None;
+        }
+        match word {
             "stop" => Some(Self::Stop),
             "toggle" => Some(Self::Toggle),
             "status" => Some(Self::Status),
@@ -39,7 +59,9 @@ impl Command {
 
     fn word(self) -> &'static str {
         match self {
-            Self::Start => "start",
+            Self::Start(None) => "start",
+            Self::Start(Some(CaptureMode::AudioVideo)) => "start --video",
+            Self::Start(Some(CaptureMode::Audio)) => "start --audio",
             Self::Stop => "stop",
             Self::Toggle => "toggle",
             Self::Status => "status",
@@ -150,5 +172,13 @@ mod tests {
         assert_eq!(Command::parse("quit"), Some(Command::Quit));
         assert_eq!(Command::parse("rm -rf"), None);
         assert_eq!(Command::parse("--selftest"), None);
+        assert_eq!(Command::parse("start"), Some(Command::Start(None)));
+        assert_eq!(
+            Command::parse("start --video\n"),
+            Some(Command::Start(Some(CaptureMode::AudioVideo)))
+        );
+        assert_eq!(Command::parse("start --audio"), Some(Command::Start(Some(CaptureMode::Audio))));
+        assert_eq!(Command::parse("start --pantalla"), None);
+        assert_eq!(Command::parse("stop --video"), None);
     }
 }

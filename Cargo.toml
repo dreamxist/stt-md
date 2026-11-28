@@ -32,7 +32,7 @@ tray-icon = "0.19"
 png = "0.17"
 cpal = "0.15"
 hound = "3.5"
-screencapturekit = { version = "1.5", features = ["macos_13_0"] }
+screencapturekit = { version = "1.5", features = ["macos_15_0"] }
 whisper-rs = { version = "0.16", features = ["metal"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
@@ -51,6 +51,8 @@ block2 = "0.6"
 objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "block2", "EKEventStore", "EKEvent", "EKCalendar", "EKCalendarItem", "EKObject", "EKParticipant", "EKTypes"] }
 libc = "0.2.189"
 global-hotkey = "0.10"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVAsset", "AVAssetExportSession", "AVAssetTrack", "AVComposition", "AVCompositionTrack", "AVMediaFormat", "AVAssetTrackSegment", "objc2-core-media"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime", "CMTimeRange", "CMBase"] }
 
 [profile.release]
 opt-level = 3

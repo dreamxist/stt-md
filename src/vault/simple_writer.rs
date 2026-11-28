@@ -19,6 +19,7 @@ pub fn write_simple(
     duration_min: i64,
     audio_path: &Path,
     audio_sys_path: Option<&Path>,
+    video: Option<&str>,
 ) -> Result<PathBuf> {
     fs::create_dir_all(output_dir)?;
     let slug = slugify(&summary.title);
@@ -53,6 +54,9 @@ pub fn write_simple(
     if let Some(sys_name) = audio_sys_path.and_then(|p| p.file_name()) {
         body.push_str(&format!("audio_sys: {}\n", sys_name.to_string_lossy()));
     }
+    if let Some(video) = video {
+        body.push_str(&format!("video: {}\n", yaml_quote(video)));
+    }
     body.push_str("source: stt-md\n");
     body.push_str("---\n\n");
 
@@ -86,6 +90,11 @@ pub fn write_simple(
             body.push_str(&format!("- [ ] {who}{}{deadline}\n", a.task));
         }
         body.push('\n');
+    }
+
+    if let Some(video) = video {
+        // Angle brackets: a plain Markdown link breaks on spaces in the name.
+        body.push_str(&format!("## Video\n\n[▶ Ver video](<{video}>)\n\n"));
     }
 
     if !summary.people.is_empty() {

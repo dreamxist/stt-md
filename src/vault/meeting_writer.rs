@@ -24,6 +24,8 @@ pub struct NoteContext<'a> {
     pub warning: Option<&'a str>,
     /// Title of the calendar event that was on when the recording started.
     pub event: Option<&'a str>,
+    /// Vault-relative path of the screen recording, embedded in the note.
+    pub video: Option<&'a str>,
 }
 
 pub fn write_meeting(
@@ -40,6 +42,7 @@ pub fn write_meeting(
         sys_path: audio_sys_path,
         warning: audio_warning,
         event,
+        video,
     } = *context;
     let slug = slugify(&summary.title);
     let meetings_dir = vault_root.join(meetings_dir_rel);
@@ -80,6 +83,9 @@ pub fn write_meeting(
     }
     if let Some(warning) = audio_warning {
         body.push_str(&format!("audio_warning: {}\n", yaml_quote(warning)));
+    }
+    if let Some(video) = video {
+        body.push_str(&format!("video: {}\n", yaml_quote(video)));
     }
     body.push_str("type: meeting\n");
     body.push_str("source: stt-md\n");
@@ -124,6 +130,10 @@ pub fn write_meeting(
             body.push_str(&format!("- [ ] {who}{}{deadline}\n", a.task));
         }
         body.push('\n');
+    }
+
+    if let Some(video) = video {
+        body.push_str(&format!("## Video\n\n![[{video}]]\n\n"));
     }
 
     if !summary.people.is_empty() {

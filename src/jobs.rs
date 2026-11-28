@@ -51,6 +51,13 @@ pub struct Job {
     pub mic_path: PathBuf,
     #[serde(default)]
     pub sys_path: Option<PathBuf>,
+    /// Screen recording, for meetings recorded with video. Absent from jobs
+    /// written before the mode existed, which then process as audio-only.
+    #[serde(default)]
+    pub video_path: Option<PathBuf>,
+    /// Milliseconds of audio recorded before the video started.
+    #[serde(default)]
+    pub video_offset_ms: u64,
     pub status: JobStatus,
     #[serde(default)]
     pub attempts: u32,
@@ -73,6 +80,8 @@ impl Job {
             duration_min: None,
             mic_path,
             sys_path,
+            video_path: None,
+            video_offset_ms: 0,
             status: JobStatus::Recording,
             attempts: 0,
             last_error: None,
@@ -113,6 +122,8 @@ impl Job {
         RecordingInput {
             mic_path: self.mic_path.clone(),
             sys_path: self.sys_path.clone(),
+            video_path: self.video_path.clone(),
+            video_offset_ms: self.video_offset_ms,
             started_at: self.started_at,
             duration_min: self.duration_min,
             calendar_title: self.calendar_title.clone(),

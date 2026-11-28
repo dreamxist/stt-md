@@ -204,9 +204,16 @@ The shortcut starts and stops a recording from any app. The same thing is availa
 
 ```bash
 /Applications/stt-md.app/Contents/MacOS/stt-md toggle   # or: start | stop
+/Applications/stt-md.app/Contents/MacOS/stt-md start --video   # this meeting with screen video (--audio: without)
 /Applications/stt-md.app/Contents/MacOS/stt-md status   # JSON: recording, queue, stage
 /Applications/stt-md.app/Contents/MacOS/stt-md quit     # what was recording stays queued
 ```
+
+### Audio + video (macOS 15+)
+
+Menu → **Modo** picks what a recording captures: **Solo audio** (the default, exactly as before) or **Audio + video (pantalla)**. The choice is remembered across launches; `start --video` / `start --audio` override it for one recording.
+
+With video, the main display is recorded to `<ts>.mp4` next to the WAVs: HEVC encoded by the Mac's media engine (ScreenCaptureKit `SCRecordingOutput`, no ffmpeg), capped at 1920 px wide and 5 fps. When the note is made, the mic and system tracks are mixed, encoded to AAC and added to the mp4 without re-encoding the image. The file then moves next to the note — `<meetings_dir>/attachments/` in obsidian mode, embedded with `![[…]]` under `## Video`; `output_dir` in simple mode, linked from the note. A minute of screen is roughly 3–7 MB depending on how much moves. It uses the Screen Recording permission the system audio already needs; no camera access.
 
 ### Stopping and housekeeping
 
@@ -323,6 +330,8 @@ src/
 ├── recording/
 │   ├── mic.rs           # cpal stream
 │   ├── system_audio.rs  # ScreenCaptureKit system-audio tap (macOS 13+)
+│   ├── screen_video.rs  # screen → HEVC mp4 via SCRecordingOutput (macOS 15+)
+│   ├── video_mux.rs     # mic + system mix → AAC track in the mp4 (AVFoundation)
 │   └── wav_writer.rs    # hound writer on its own thread, flushed every 5 s
 ├── transcription/
 │   └── whisper.rs       # whisper-rs wrapper: windows, progress, hallucination filters

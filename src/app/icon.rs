@@ -6,11 +6,47 @@ const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/icon-256.png");
 const TRAY_ICON_SIZE: u32 = 20;
 
 pub fn build_idle_icon() -> Icon {
-    match glyph_icon_from_png(APP_ICON_PNG, TRAY_ICON_SIZE) {
-        Ok(icon) => icon,
+    to_icon(glyph_rgba())
+}
+
+/// The same glyph with a dot in the corner. Same size as the idle icon on
+/// purpose: a wider item (it used to carry the timer as text) is the first
+/// one macOS hides when the menubar runs out of room, and then there was no
+/// way to stop the recording.
+pub fn build_recording_icon() -> Icon {
+    let mut rgba = glyph_rgba();
+    stamp_dot(&mut rgba, TRAY_ICON_SIZE as usize);
+    to_icon(rgba)
+}
+
+fn glyph_rgba() -> Vec<u8> {
+    match glyph_rgba_from_png(APP_ICON_PNG, TRAY_ICON_SIZE) {
+        Ok(rgba) => rgba,
         Err(e) => {
             eprintln!("[stt-md] failed to build tray icon from app icon: {e:?}");
-            fallback_idle_icon()
+            fallback_rgba()
+        }
+    }
+}
+
+fn to_icon(rgba: Vec<u8>) -> Icon {
+    Icon::from_rgba(rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE).expect("valid RGBA buffer")
+}
+
+/// A solid dot in the bottom-right corner, cut out of the glyph with a
+/// transparent ring so it reads as a separate mark.
+fn stamp_dot(rgba: &mut [u8], size: usize) {
+    let (cx, cy) = (size as f32 - 4.5, size as f32 - 4.5);
+    let (dot, ring) = (3.6_f32, 5.2_f32);
+    for y in 0..size {
+        for x in 0..size {
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            let alpha = &mut rgba[(y * size + x) * 4 + 3];
+            if d <= dot {
+                *alpha = 255;
+            } else if d <= ring {
+                *alpha = 0;
+            }
         }
     }
 }
@@ -18,7 +54,7 @@ pub fn build_idle_icon() -> Icon {
 /// Extracts the light glyph (waveform + text lines) from the app icon and
 /// turns it into a monochrome template image: luminance → alpha, so the dark
 /// tile background disappears and macOS tints it for light/dark menubars.
-fn glyph_icon_from_png(png_bytes: &[u8], size: u32) -> anyhow::Result<Icon> {
+fn glyph_rgba_from_png(png_bytes: &[u8], size: u32) -> anyhow::Result<Vec<u8>> {
     let decoder = png::Decoder::new(png_bytes);
     let mut reader = decoder.read_info()?;
     let mut buf = vec![0u8; reader.output_buffer_size()];
@@ -81,10 +117,10 @@ fn glyph_icon_from_png(png_bytes: &[u8], size: u32) -> anyhow::Result<Icon> {
             rgba[idx + 3] = (avg * 255.0).round() as u8;
         }
     }
-    Icon::from_rgba(rgba, size, size).map_err(|e| anyhow::anyhow!("bad rgba: {e}"))
+    Ok(rgba)
 }
 
-fn fallback_idle_icon() -> Icon {
+fn fallback_rgba() -> Vec<u8> {
     // 20x20. "STT" en pixel art (5x7 por letra, separador 1px).
     let pattern: [&str; 20] = [
         "....................",
@@ -111,7 +147,7 @@ fn fallback_idle_icon() -> Icon {
     rgba_from_pattern(&pattern)
 }
 
-fn rgba_from_pattern(pattern: &[&str]) -> Icon {
+fn rgba_from_pattern(pattern: &[&str]) -> Vec<u8> {
     let size = pattern.len() as u32;
     debug_assert!(pattern.iter().all(|r| r.chars().count() == size as usize));
     let mut rgba = vec![0u8; (size * size * 4) as usize];
@@ -123,5 +159,24 @@ fn rgba_from_pattern(pattern: &[&str]) -> Icon {
             }
         }
     }
-    Icon::from_rgba(rgba, size, size).expect("valid RGBA buffer")
+    rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_recording_dot_marks_only_the_corner() {
+        let size = TRAY_ICON_SIZE as usize;
+        let idle = glyph_rgba();
+        let mut rec = idle.clone();
+        stamp_dot(&mut rec, size);
+        let alpha = |buf: &[u8], x: usize, y: usize| buf[(y * size + x) * 4 + 3];
+        assert_eq!(alpha(&rec, size - 5, size - 5), 255);
+        for (x, y) in [(2, 2), (size / 2, 2), (2, size / 2)] {
+            assert_eq!(alpha(&rec, x, y), alpha(&idle, x, y));
+        }
+        assert_eq!(rec.len(), size * size * 4);
+    }
 }
