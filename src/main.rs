@@ -30,7 +30,7 @@ use app_state::AppState;
 use config::{Config, OutputMode};
 use jobs::{Job, JobEvent, JobStatus, SharedConfig};
 use pipeline::{RecordingInput, Stage};
-use recording::RecordingSession;
+use recording::{CaptureMode, RecordingSession};
 
 /// Hard cap on a single recording; beyond this the Stop was forgotten.
 const MAX_RECORDING_HOURS: i64 = 4;
@@ -53,14 +53,25 @@ stt-md toggle          empieza o detiene la grabación en la app abierta
 stt-md start | stop    lo mismo, sin alternar
 stt-md status          estado de la app abierta, en JSON
 stt-md quit            cierra la app abierta; lo que esté grabando queda en cola
-stt-md --selftest [s]  graba s segundos (20) y procesa, sin menubar";
+stt-md start --video   empieza grabando audio + pantalla (--audio: solo audio)
+stt-md --selftest [s] [--video]
+                       graba s segundos (20) y procesa, sin menubar";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--selftest") => {
-            let seconds = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(20);
-            match selftest(seconds) {
+            let seconds = args
+                .iter()
+                .skip(1)
+                .find_map(|s| s.parse().ok())
+                .unwrap_or(20);
+            let mode = if args.iter().any(|a| a == "--video") {
+                CaptureMode::AudioVideo
+            } else {
+                CaptureMode::Audio
+            };
+            match selftest(seconds, mode) {
                 Ok(()) => println!("[selftest] ✓ todo el camino funciona"),
                 Err(e) => {
                     eprintln!("[selftest] ✗ falló: {e:#}");
@@ -69,7 +80,7 @@ fn main() {
             }
         }
         Some("help" | "--help" | "-h") => println!("{USAGE}"),
-        Some(word) => match control::Command::parse(word) {
+        Some(_) => match control::Command::parse(&args.join(" ")) {
             Some(command) => match control::send(&paths::socket_path(), command) {
                 Ok(reply) => {
                     println!("{reply}");
@@ -83,7 +94,7 @@ fn main() {
                 }
             },
             None => {
-                eprintln!("comando desconocido: {word}\n\n{USAGE}");
+                eprintln!("comando desconocido: {}\n\n{USAGE}", args.join(" "));
                 std::process::exit(2);
             }
         },
@@ -115,15 +126,20 @@ fn main() {
 /// used to be starting a real meeting by hand and hoping. Running the same
 /// binary from the same bundle exercises the whole path under the identity that
 /// actually holds the grants.
-fn selftest(seconds: u64) -> anyhow::Result<()> {
+fn selftest(seconds: u64, mode: CaptureMode) -> anyhow::Result<()> {
     let cfg = Config::load_or_init()?;
     cfg.validate()?;
 
-    let (session, used_system) = RecordingSession::start_with_fallback()?;
+    let (mut session, used_system) = RecordingSession::start_with_fallback()?;
     println!(
         "[selftest] grabando {seconds}s — audio del sistema: {}",
         if used_system { "sí" } else { "NO (falta el permiso de Grabación de pantalla)" }
     );
+    if mode.records_video() {
+        let path = session.start_video()?;
+        println!("[selftest] video de pantalla: {}", path.display());
+    }
+    let session_offset = session.video_offset_ms();
     let started_at = Local::now();
     thread::sleep(Duration::from_secs(seconds));
 
@@ -132,10 +148,22 @@ fn selftest(seconds: u64) -> anyhow::Result<()> {
     if let Some(sys) = &output.sys_path {
         println!("[selftest] pista del sistema: {}", sys.display());
     }
+    if let Some(video) = &output.video_path {
+        let bytes = std::fs::metadata(video).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "[selftest] video: {} ({:.1} MB)",
+            video.display(),
+            bytes as f64 / 1_000_000.0
+        );
+    } else if mode.records_video() {
+        anyhow::bail!("se pidió video y la grabación no dejó archivo");
+    }
 
     let input = RecordingInput {
         mic_path: output.mic_path,
         sys_path: output.sys_path,
+        video_path: output.video_path,
+        video_offset_ms: session_offset,
         started_at,
         duration_min: Some(1),
         calendar_title: None,
@@ -256,6 +284,8 @@ struct ActiveRecording {
     session: RecordingSession,
     job: Job,
     used_system: bool,
+    /// Whether the screen is being recorded too.
+    video: bool,
     silence_notified: bool,
     remote_missing_notified: bool,
 }
@@ -278,6 +308,8 @@ struct App {
     state: Arc<Mutex<AppState>>,
     recording: Option<ActiveRecording>,
     current_event: calendar_reminder::CurrentEvent,
+    /// What the next recording captures, as picked in the menu.
+    capture_mode: CaptureMode,
 
     queue_dir: std::path::PathBuf,
     job_tx: Sender<Job>,
@@ -376,7 +408,13 @@ fn run() -> anyhow::Result<()> {
 
     let cfg_mtime = config_mtime();
     let hotkey_text = hotkey_label.is_some().then_some(cfg.hotkey.as_str());
-    let menu = AppMenu::new(hotkey_text)?;
+    let video_supported = recording::video_supported();
+    let capture_mode = match CaptureMode::load() {
+        CaptureMode::AudioVideo if !video_supported => CaptureMode::Audio,
+        mode => mode,
+    };
+    println!("[stt-md] capture mode: {}", capture_mode.word());
+    let menu = AppMenu::new(hotkey_text, capture_mode, video_supported)?;
     let cfg: SharedConfig = Arc::new(RwLock::new(Arc::new(cfg)));
 
     let queue_dir = paths::queue_dir();
@@ -398,6 +436,7 @@ fn run() -> anyhow::Result<()> {
         state,
         recording: None,
         current_event,
+        capture_mode,
         queue_dir,
         job_tx,
         job_events,
@@ -534,6 +573,7 @@ impl App {
         let cfg = self.config();
         match action {
             Action::Toggle => self.toggle(),
+            Action::SetCaptureMode(mode) => self.set_capture_mode(mode),
             Action::OpenNote(path) => open_note(&path, &cfg),
             Action::Retry(job) => self.retry(job),
             Action::ShowNotesFolder => open(cfg.notes_root()),
@@ -572,10 +612,16 @@ impl App {
         use control::Command::*;
         let recording = self.recording.is_some();
         match command {
-            Start if recording => "ya estaba grabando".to_string(),
+            Start(_) if recording => "ya estaba grabando".to_string(),
             Stop if !recording => "no hay grabación en curso".to_string(),
-            Start | Stop | Toggle => {
-                self.toggle();
+            Start(Some(CaptureMode::AudioVideo)) if !recording::video_supported() => {
+                "error: grabar video necesita macOS 15 o posterior".to_string()
+            }
+            Start(_) | Stop | Toggle => {
+                match command {
+                    Start(mode) => self.start_recording(mode.unwrap_or(self.capture_mode)),
+                    _ => self.toggle(),
+                }
                 match (recording, self.recording.is_some()) {
                     (false, true) => "grabando".to_string(),
                     (true, false) => "detenida; procesando la nota".to_string(),
@@ -594,6 +640,8 @@ impl App {
             "recording": self.recording.is_some(),
             "elapsed_secs": self.recording.as_ref().map(|r| r.session.started_at.elapsed().as_secs()),
             "system_audio": self.recording.as_ref().map(|r| r.used_system),
+            "video": self.recording.as_ref().map(|r| r.video),
+            "capture_mode": self.capture_mode.word(),
             "queued": self.queued,
             "processing": self.in_progress.as_ref().map(|p| {
                 serde_json::json!({ "meeting": p.label, "stage": p.stage.label() })
@@ -607,12 +655,21 @@ impl App {
         if self.recording.is_some() {
             self.stop_recording(StopReason::User);
         } else {
-            self.start_recording();
+            self.start_recording(self.capture_mode);
         }
     }
 
-    fn start_recording(&mut self) {
-        let (session, used_system) = match RecordingSession::start_with_fallback() {
+    fn set_capture_mode(&mut self, mode: CaptureMode) {
+        self.capture_mode = mode;
+        self.menu.set_capture_mode(mode);
+        if let Err(e) = mode.save() {
+            eprintln!("[stt-md] could not save the capture mode: {e:#}");
+        }
+        println!("[stt-md] capture mode set to {}", mode.word());
+    }
+
+    fn start_recording(&mut self, mode: CaptureMode) {
+        let (mut session, used_system) = match RecordingSession::start_with_fallback() {
             Ok(started) => started,
             Err(e) => {
                 eprintln!("[stt-md] failed to start recording: {e:?}");
@@ -633,11 +690,22 @@ impl App {
         if !used_system {
             notifications::system_audio_unavailable();
         }
+        let video = mode.records_video()
+            && match session.start_video() {
+                Ok(_) => true,
+                Err(e) => {
+                    eprintln!("[stt-md] screen video unavailable, recording audio only: {e:#}");
+                    notifications::video_unavailable(&format!("{e:#}"));
+                    false
+                }
+            };
 
         // On record from the first second: if the app dies mid-meeting, this
         // file is how the next launch knows there is audio to rescue.
         let (mic_path, sys_path) = session.paths();
-        let job = Job::for_recording(Local::now(), mic_path, sys_path, calendar_title);
+        let mut job = Job::for_recording(Local::now(), mic_path, sys_path, calendar_title);
+        job.video_path = session.video_path();
+        job.video_offset_ms = session.video_offset_ms();
         if let Err(e) = job.save(&self.queue_dir) {
             eprintln!("[stt-md] could not record job {}: {e:#}", job.id);
         }
@@ -647,6 +715,7 @@ impl App {
             session,
             job,
             used_system,
+            video,
             silence_notified: false,
             remote_missing_notified: false,
         });
@@ -674,11 +743,18 @@ impl App {
         job.status = JobStatus::Pending;
 
         match active.session.stop() {
-            Ok(output) => println!(
-                "[stt-md] recording stopped ({reason:?}, {} min, {} tap restarts)",
-                job.duration_min.unwrap_or(0),
-                output.sys_restarts
-            ),
+            Ok(output) => {
+                println!(
+                    "[stt-md] recording stopped ({reason:?}, {} min, {} tap restarts)",
+                    job.duration_min.unwrap_or(0),
+                    output.sys_restarts
+                );
+                // A video that didn't close is not linked; the audio goes on.
+                if active.video && output.video_path.is_none() {
+                    notifications::video_unavailable("el archivo no se cerró bien");
+                }
+                job.video_path = output.video_path;
+            }
             // Whatever reached the disk before the writer failed is still a
             // recording: let the queue try it instead of dropping the meeting.
             Err(e) => eprintln!("[stt-md] stop error, processing what was written: {e:?}"),
@@ -913,12 +989,18 @@ impl App {
     fn redraw(&mut self) {
         self.last_redraw = Instant::now();
         let processing = self.processing_line();
+        self.menu.set_capture_enabled(self.recording.is_none());
 
         let (title, status) = match &self.recording {
             Some(active) => {
                 let timer = mmss(active.session.started_at.elapsed().as_secs());
                 self.menu.toggle.set_text(format!("Detener — {timer}"));
-                let source = if active.used_system { "mic + sistema" } else { "solo mic" };
+                let source = match (active.used_system, active.video) {
+                    (true, true) => "mic + sistema + pantalla",
+                    (true, false) => "mic + sistema",
+                    (false, true) => "solo mic + pantalla",
+                    (false, false) => "solo mic",
+                };
                 let mut status = format!("● Grabando {timer} ({source})");
                 if let Some(p) = &processing {
                     status.push_str(&format!(" · {}", p.to_lowercase()));

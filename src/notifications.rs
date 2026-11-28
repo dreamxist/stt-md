@@ -128,6 +128,13 @@ pub fn system_audio_unavailable() {
     );
 }
 
+pub fn video_unavailable(reason: &str) {
+    notify(
+        "Grabando sin video",
+        &format!("No se pudo grabar la pantalla ({reason}). El audio se graba igual."),
+    );
+}
+
 pub fn recording_silent(minutes: u64, auto_stop_in: Option<u64>) {
     let tail = match auto_stop_in {
         Some(more) => format!("Si sigue así se detiene sola en {more} min."),

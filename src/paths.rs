@@ -45,6 +45,11 @@ pub fn history_file() -> PathBuf {
     app_support_dir().join("history.jsonl")
 }
 
+/// The capture mode last chosen from the menu ("audio" or "audio_video").
+pub fn capture_mode_file() -> PathBuf {
+    app_support_dir().join("capture_mode")
+}
+
 pub fn socket_path() -> PathBuf {
     app_support_dir().join("stt-md.sock")
 }

@@ -22,6 +22,10 @@ const SAMPLE_RATE: usize = audio_utils::TARGET_RATE as usize;
 pub struct RecordingInput {
     pub mic_path: PathBuf,
     pub sys_path: Option<PathBuf>,
+    /// Screen recording (`<ts>.mp4`) when the meeting was recorded with video.
+    pub video_path: Option<PathBuf>,
+    /// Milliseconds of audio recorded before the video started.
+    pub video_offset_ms: u64,
     pub started_at: DateTime<Local>,
     /// Wall-clock length of the meeting. `None` when nobody was there to
     /// measure it (a recording recovered after a crash): the audio decides.
@@ -145,6 +149,10 @@ pub fn process(
         .unwrap_or((longest / SAMPLE_RATE / 60) as i64)
         .max(1);
 
+    if let Some(video) = input.video_path.as_deref() {
+        add_meeting_audio(video, &mic_samples, sys_samples.as_deref(), input.video_offset_ms);
+    }
+
     on_stage(Stage::Summarizing);
     let calendar_title = input.calendar_title.as_deref();
     let models = cfg.summary_models();
@@ -181,9 +189,18 @@ pub fn process(
             summary.enforce_grounding(&transcript_text);
 
             on_stage(Stage::Writing);
+            let meetings_rel = vault::expand_pattern(&cfg.meetings_dir, &input.started_at);
+            let video_rel = input.video_path.as_deref().and_then(|src| {
+                let dir = vault_root.join(&meetings_rel).join(vault::ATTACHMENTS_DIR);
+                let placed = place_video_or_log(src, &dir)?;
+                placed
+                    .strip_prefix(vault_root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            });
             let written = vault::meeting_writer::write_meeting(
                 vault_root,
-                &vault::expand_pattern(&cfg.meetings_dir, &input.started_at),
+                &meetings_rel,
                 input.started_at,
                 &summary,
                 &segments,
@@ -193,6 +210,7 @@ pub fn process(
                     sys_path: input.sys_path.as_deref(),
                     warning: audio_warning.as_deref(),
                     event: calendar_title,
+                    video: video_rel.as_deref(),
                 },
             )?;
             println!("[stt-md] wrote meeting to {}", written.absolute_path.display());
@@ -236,6 +254,10 @@ pub fn process(
             summary.enforce_grounding(&transcript_text);
 
             on_stage(Stage::Writing);
+            let video_name = input.video_path.as_deref().and_then(|src| {
+                let placed = place_video_or_log(src, &cfg.output_dir)?;
+                placed.file_name().map(|n| n.to_string_lossy().into_owned())
+            });
             let path = vault::simple_writer::write_simple(
                 cfg.output_dir.as_path(),
                 input.started_at,
@@ -244,6 +266,7 @@ pub fn process(
                 duration_min,
                 &input.mic_path,
                 input.sys_path.as_deref(),
+                video_name.as_deref(),
             )?;
             println!("[stt-md] wrote {}", path.display());
             Ok(ProcessedMeeting {
@@ -265,6 +288,41 @@ pub fn process(
 /// nobody on the other side talks — so the note says what is known and no
 /// more. It used to claim the audio "never came back" for both, on meetings
 /// where the other side spoke for another hour.
+/// Gives the screen recording the meeting's sound. Skipped when the file was
+/// already placed or already has it (a retried job), and never fatal: a
+/// silent video is still worth linking, the WAVs keep the audio.
+fn add_meeting_audio(video: &Path, mic: &[f32], sys: Option<&[f32]>, offset_ms: u64) {
+    if !video.exists() || crate::recording::video_mux::has_audio(video) {
+        return;
+    }
+    let t0 = Instant::now();
+    let skip = (offset_ms as usize * SAMPLE_RATE) / 1000;
+    let mix = crate::recording::video_mux::mix_tracks(mic, sys, skip);
+    match crate::recording::video_mux::add_audio(video, &mix, audio_utils::TARGET_RATE) {
+        Ok(()) => println!(
+            "[stt-md] added audio to {} in {}ms",
+            video.display(),
+            t0.elapsed().as_millis()
+        ),
+        Err(e) => eprintln!("[stt-md] video stays silent: {e:#}"),
+    }
+}
+
+/// A video that can't be moved must not cost the note: the meeting is still
+/// written, without the embed, and the file stays where it was recorded.
+fn place_video_or_log(src: &Path, dest_dir: &Path) -> Option<PathBuf> {
+    match vault::place_video(src, dest_dir) {
+        Ok(placed) => {
+            println!("[stt-md] video placed at {}", placed.display());
+            Some(placed)
+        }
+        Err(e) => {
+            eprintln!("[stt-md] could not place video {}: {e:#}", src.display());
+            None
+        }
+    }
+}
+
 fn dead_air_warning(at_secs: f32, run_secs: f32, track_secs: f32) -> String {
     let clock = |secs: f32| format!("{:02}:{:02}", secs as u64 / 60, secs as u64 % 60);
     if at_secs + run_secs >= track_secs - 5.0 {
@@ -423,6 +481,8 @@ mod tests {
         let input = RecordingInput {
             mic_path: mic,
             sys_path: None,
+            video_path: None,
+            video_offset_ms: 0,
             started_at: Local::now(),
             duration_min: None,
             calendar_title: None,

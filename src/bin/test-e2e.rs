@@ -40,6 +40,8 @@ fn main() -> Result<()> {
         started_at: started_at_from_file_name(&mic_path).unwrap_or_else(Local::now),
         mic_path,
         sys_path,
+        video_path: None,
+        video_offset_ms: 0,
         duration_min: None,
         calendar_title: None,
     };

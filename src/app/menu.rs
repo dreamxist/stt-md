@@ -3,11 +3,12 @@
 use std::path::PathBuf;
 
 use tray_icon::menu::accelerator::Accelerator;
-use tray_icon::menu::{IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use stt_md::history::HistoryEntry;
 use stt_md::jobs::Job;
+use stt_md::recording::CaptureMode;
 
 use super::icon;
 
@@ -19,6 +20,7 @@ const TITLE_CHARS: usize = 46;
 #[derive(Debug, Clone)]
 pub enum Action {
     Toggle,
+    SetCaptureMode(CaptureMode),
     OpenNote(PathBuf),
     Retry(Job),
     ShowNotesFolder,
@@ -34,6 +36,9 @@ pub struct AppMenu {
     /// First line, never clickable: what the app is doing right now.
     pub status: MenuItem,
     pub toggle: MenuItem,
+    capture: Submenu,
+    audio_only: CheckMenuItem,
+    audio_video: CheckMenuItem,
     pub last_note: MenuItem,
     recent: Submenu,
     failed: Submenu,
@@ -56,11 +61,21 @@ pub struct AppMenu {
 impl AppMenu {
     /// `hotkey` is the global shortcut as configured ("ctrl+alt+cmd+r"), shown
     /// next to the start item when it parses.
-    pub fn new(hotkey: Option<&str>) -> anyhow::Result<Self> {
+    /// `video_supported` is false before macOS 15, where the video option is
+    /// shown but can't be picked.
+    pub fn new(hotkey: Option<&str>, mode: CaptureMode, video_supported: bool) -> anyhow::Result<Self> {
         let accelerator = hotkey.and_then(|h| h.parse::<Accelerator>().ok());
+        let video_label = if video_supported {
+            "Audio + video (pantalla)"
+        } else {
+            "Audio + video (requiere macOS 15)"
+        };
         let menu = Self {
             status: MenuItem::new("Listo para grabar", false, None),
             toggle: MenuItem::new("Empezar reunión", true, accelerator),
+            capture: Submenu::new("", true),
+            audio_only: CheckMenuItem::new("Solo audio", true, false, None),
+            audio_video: CheckMenuItem::new(video_label, video_supported, false, None),
             last_note: MenuItem::new("Abrir última nota", false, None),
             recent: Submenu::new("Notas recientes", false),
             failed: Submenu::new("Sin procesar", true),
@@ -83,6 +98,8 @@ impl AppMenu {
             recent_items: Vec::new(),
             failed_items: Vec::new(),
         };
+        menu.capture.append_items(&[&menu.audio_only, &menu.audio_video])?;
+        menu.set_capture_mode(mode);
         menu.summary
             .append_items(&[&menu.summarizer, &menu.spend, &menu.key, &menu.remove_key])?;
         menu.settings.append_items(&[
@@ -100,6 +117,7 @@ impl AppMenu {
         let mut items: Vec<&dyn IsMenuItem> = vec![
             &self.status,
             &self.toggle,
+            &self.capture,
             &self.separators[0],
             &self.last_note,
             &self.recent,
@@ -142,6 +160,12 @@ impl AppMenu {
         if let Some((_, action)) = fixed.into_iter().find(|(item, _)| item.id() == id) {
             return Some(action);
         }
+        if self.audio_only.id() == id {
+            return Some(Action::SetCaptureMode(CaptureMode::Audio));
+        }
+        if self.audio_video.id() == id {
+            return Some(Action::SetCaptureMode(CaptureMode::AudioVideo));
+        }
         if self.last_note.id() == id {
             return self.recent_items.first().map(|(_, p)| Action::OpenNote(p.clone()));
         }
@@ -152,6 +176,20 @@ impl AppMenu {
             .iter()
             .find(|(item, _)| item.id() == id)
             .map(|(_, job)| Action::Retry(job.clone()))
+    }
+
+    /// Ticks the chosen mode and names it in the submenu title. AppKit toggles
+    /// a check item on click by itself, so this also undoes that toggle on the
+    /// item that was already selected.
+    pub fn set_capture_mode(&self, mode: CaptureMode) {
+        self.audio_only.set_checked(mode == CaptureMode::Audio);
+        self.audio_video.set_checked(mode == CaptureMode::AudioVideo);
+        self.capture.set_text(format!("Modo: {}", capture_label(mode)));
+    }
+
+    /// The mode can't change halfway through a recording.
+    pub fn set_capture_enabled(&self, enabled: bool) {
+        self.capture.set_enabled(enabled);
     }
 
     /// Fills "Abrir última nota" and "Notas recientes" (newest first).
@@ -207,6 +245,13 @@ impl AppMenu {
             Ok(menu) => tray.set_menu(Some(Box::new(menu))),
             Err(e) => eprintln!("[stt-md] failed to rebuild the menu: {e:?}"),
         }
+    }
+}
+
+pub fn capture_label(mode: CaptureMode) -> &'static str {
+    match mode {
+        CaptureMode::Audio => "solo audio",
+        CaptureMode::AudioVideo => "audio + video",
     }
 }
 

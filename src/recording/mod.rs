@@ -1,5 +1,7 @@
 pub mod mic;
+pub mod screen_video;
 pub mod system_audio;
+pub mod video_mux;
 pub mod wav_writer;
 
 use anyhow::{anyhow, Result};
@@ -14,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::paths;
 use mic::MicCapture;
+use screen_video::ScreenVideoCapture;
 use system_audio::{
     new_last_audio, LastAudio, SystemAudioCapture, SYSTEM_AUDIO_CHANNELS, SYSTEM_AUDIO_SAMPLE_RATE,
 };
@@ -80,6 +83,75 @@ pub enum AudioSource {
     MicAndSystem,
 }
 
+/// What a recording captures. Audio alone is the default and behaves exactly
+/// as before; audio + video also records the main display to an HEVC mp4.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    #[default]
+    Audio,
+    AudioVideo,
+}
+
+impl CaptureMode {
+    pub fn parse(word: &str) -> Option<Self> {
+        match word.trim() {
+            "audio" => Some(Self::Audio),
+            "audio_video" | "video" => Some(Self::AudioVideo),
+            _ => None,
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Audio => "audio",
+            Self::AudioVideo => "audio_video",
+        }
+    }
+
+    pub fn records_video(self) -> bool {
+        self == Self::AudioVideo
+    }
+
+    /// The mode picked from the menu, kept across launches. Lives in its own
+    /// file because rewriting `config.toml` would drop the user's comments.
+    pub fn load() -> Self {
+        std::fs::read_to_string(paths::capture_mode_file())
+            .ok()
+            .and_then(|s| Self::parse(&s))
+            .unwrap_or_default()
+    }
+
+    pub fn save(self) -> Result<()> {
+        std::fs::write(paths::capture_mode_file(), self.word())?;
+        Ok(())
+    }
+}
+
+/// SCRecordingOutput, which writes the mp4, exists from macOS 15 on.
+pub fn video_supported() -> bool {
+    macos_major_version().is_some_and(|v| v >= 15)
+}
+
+fn macos_major_version() -> Option<u32> {
+    let mut buf = [0u8; 32];
+    let mut len = buf.len();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let version = std::str::from_utf8(&buf[..len]).ok()?.trim_end_matches('\0');
+    version.split('.').next()?.parse().ok()
+}
+
 /// Paths of the WAV file(s) produced by a recording session. `sys_path` is
 /// present only when system audio was captured (mic+system mode).
 #[derive(Debug, Clone)]
@@ -88,6 +160,8 @@ pub struct RecordingOutput {
     pub sys_path: Option<PathBuf>,
     /// Times the system tap died and had to be revived mid-recording.
     pub sys_restarts: u32,
+    /// The screen recording, when the session had one and it closed cleanly.
+    pub video_path: Option<PathBuf>,
 }
 
 /// The system-audio tap and everything needed to revive it.
@@ -112,6 +186,10 @@ pub struct RecordingSession {
     mic_wav: WavSink,
     sys_wav: Option<WavSink>,
     last_voice: LastVoice,
+    video: Option<ScreenVideoCapture>,
+    /// How far into the audio the video started; the soundtrack added to the
+    /// mp4 skips that much so image and sound line up.
+    video_offset: Duration,
 }
 
 impl RecordingSession {
@@ -149,6 +227,8 @@ impl RecordingSession {
             mic_wav,
             sys_wav: None,
             last_voice,
+            video: None,
+            video_offset: Duration::ZERO,
         })
     }
 
@@ -201,6 +281,8 @@ impl RecordingSession {
             mic_wav,
             sys_wav: Some(sys_wav),
             last_voice,
+            video: None,
+            video_offset: Duration::ZERO,
         })
     }
 
@@ -211,6 +293,31 @@ impl RecordingSession {
             self.mic_wav.path.clone(),
             self.sys_wav.as_ref().map(|w| w.path.clone()),
         )
+    }
+
+    /// Starts recording the screen next to the audio, named after the same
+    /// timestamp (`<ts>.mp4`). The audio is already running, so a failure here
+    /// leaves an audio-only recording rather than no recording.
+    pub fn start_video(&mut self) -> Result<PathBuf> {
+        let stem = self
+            .mic_wav
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().trim_end_matches("-mic").to_string())
+            .unwrap_or_else(timestamp_base);
+        let path = paths::recordings_dir().join(format!("{stem}.mp4"));
+        let capture = ScreenVideoCapture::start(&path)?;
+        self.video_offset = self.started_at.elapsed();
+        self.video = Some(capture);
+        Ok(path)
+    }
+
+    pub fn video_path(&self) -> Option<PathBuf> {
+        self.video.as_ref().map(|v| v.path().to_path_buf())
+    }
+
+    pub fn video_offset_ms(&self) -> u64 {
+        self.video_offset.as_millis() as u64
     }
 
     /// How long neither the mic nor the system audio has carried voice.
@@ -276,11 +383,18 @@ impl RecordingSession {
         self.system.as_ref().map_or(0, |t| t.restarts)
     }
 
-    pub fn stop(self) -> Result<RecordingOutput> {
+    pub fn stop(mut self) -> Result<RecordingOutput> {
+        let sys_restarts = self.system_restarts();
+        let video_path = self.video.take().and_then(|v| {
+            v.stop()
+                .map_err(|e| eprintln!("[stt-md] screen video lost: {e:#}"))
+                .ok()
+        });
         let output = RecordingOutput {
             mic_path: self.mic_wav.path.clone(),
             sys_path: self.sys_wav.as_ref().map(|w| w.path.clone()),
-            sys_restarts: self.system_restarts(),
+            sys_restarts,
+            video_path,
         };
 
         // Drop the captures first so every sender closes; each WAV writer then
@@ -315,6 +429,21 @@ fn join_or_log(name: &str, handle: JoinHandle<Result<()>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_modes_read_back_what_they_write() {
+        for mode in [CaptureMode::Audio, CaptureMode::AudioVideo] {
+            assert_eq!(CaptureMode::parse(mode.word()), Some(mode));
+        }
+        assert_eq!(CaptureMode::parse("video\n"), Some(CaptureMode::AudioVideo));
+        assert_eq!(CaptureMode::parse("pantalla"), None);
+        assert_eq!(CaptureMode::default(), CaptureMode::Audio);
+    }
+
+    #[test]
+    fn this_mac_reports_a_macos_version() {
+        assert!(macos_major_version().is_some_and(|v| v >= 11));
+    }
 
     #[test]
     fn restarts_back_off_until_audio_proves_the_tap_alive() {

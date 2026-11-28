@@ -25,7 +25,7 @@
     <key>NSMicrophoneUsageDescription</key>
     <string>stt-md captura tu micrófono para transcribir reuniones localmente.</string>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>stt-md captura el audio del sistema (Zoom/Meet/Teams) para transcribir reuniones remotas. Todo el audio se procesa localmente; nada sale de tu máquina.</string>
+    <string>stt-md captura el audio del sistema (Zoom/Meet/Teams) para transcribir reuniones remotas y, si eliges el modo audio + video, graba la pantalla. Todo se procesa localmente; nada sale de tu máquina.</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
     <string>stt-md revisa tu calendario para sugerirte grabar cuando empieza una reunión. Nada sale de tu máquina.</string>
     <key>NSCalendarsUsageDescription</key>
