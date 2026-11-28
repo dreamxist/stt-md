@@ -1037,6 +1037,8 @@ impl App {
         if let Some(days) = self.config().keep_recordings_days {
             jobs::sweep_old_recordings(&paths::recordings_dir(), &self.queue_dir, days, SystemTime::now());
             self.refresh_recordings_item();
+            // The rows say whether their recording is still there.
+            self.refresh_recent();
         }
     }
 

@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Datelike, Local};
+use chrono::Datelike;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, sel};
 use serde::Serialize;
@@ -107,7 +107,7 @@ impl UiCommand {
             Self::Show => Action::ShowWindow,
             Self::NoteFolder(i) => Action::Reveal(recent.get(i)?.note_path.clone()),
             Self::NoteRecording(i) => {
-                Action::Reveal(recording_for(&paths::recordings_dir(), recent.get(i)?.at)?)
+                Action::Reveal(recording_for(&paths::recordings_dir(), recent.get(i)?)?)
             }
             Self::Toggle => Action::Toggle,
             Self::SetCaptureMode(mode) => Action::SetCaptureMode(mode),
@@ -213,7 +213,7 @@ impl PageNote {
         Self {
             snippet: snippet_of(&summary),
             summary,
-            has_recording: recording_for(recordings, entry.at).is_some(),
+            has_recording: recording_for(recordings, entry).is_some(),
             ..Self::from(entry)
         }
     }
@@ -242,18 +242,44 @@ fn snippet_of(summary: &str) -> String {
         .collect()
 }
 
-/// The recording of the meeting that started at `at`, if it is still in the
-/// recordings folder: the video when there is one, else the microphone track.
-/// Files are named after the second the capture started, which is a moment
-/// before the meeting's own start time is taken.
-pub fn recording_for(recordings: &Path, at: DateTime<Local>) -> Option<PathBuf> {
-    (0..=RECORDING_LEAD_SECS).find_map(|back| {
-        let base = (at - chrono::Duration::seconds(back)).format("%Y-%m-%d-%H%M%S").to_string();
-        [".mp4", "-mic.wav", ".wav"]
-            .iter()
-            .map(|suffix| recordings.join(format!("{base}{suffix}")))
-            .find(|path| path.exists())
+/// The recording of a meeting, if it is still on disk: its video, which the
+/// note pipeline moves next to the note, else the microphone track in the
+/// recordings folder. Files there are named after the second the capture
+/// started, which is a moment before the meeting's own start time is taken.
+pub fn recording_for(recordings: &Path, entry: &HistoryEntry) -> Option<PathBuf> {
+    placed_video(&entry.note_path).or_else(|| {
+        (0..=RECORDING_LEAD_SECS).find_map(|back| {
+            let base = (entry.at - chrono::Duration::seconds(back))
+                .format("%Y-%m-%d-%H%M%S")
+                .to_string();
+            [".mp4", "-mic.wav", ".wav"]
+                .iter()
+                .map(|suffix| recordings.join(format!("{base}{suffix}")))
+                .find(|path| path.exists())
+        })
     })
+}
+
+/// The video named in the note's front matter. Its path is relative to the
+/// folder the notes hang from, which is one of the note's ancestors.
+fn placed_video(note: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(note).ok()?;
+    let rel = video_of(&text)?;
+    note.ancestors().skip(1).map(|dir| dir.join(&rel)).find(|path| path.is_file())
+}
+
+fn video_of(note: &str) -> Option<String> {
+    let mut lines = note.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let value = lines
+        .take_while(|l| l.trim() != "---")
+        .find_map(|l| l.strip_prefix("video: "))?
+        .trim();
+    let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+    let value = value.replace("\\\"", "\"").replace("\\\\", "\\");
+    (!value.is_empty()).then_some(value)
 }
 
 /// Top-left corner that centres a window on a screen, all in points.
@@ -640,25 +666,52 @@ mod tests {
         let bare = PageNote::read(&entry, &dir);
         assert_eq!(bare.snippet, "Se acordó el plan.");
         assert!(!bare.has_recording);
-        assert_eq!(recording_for(&dir, entry.at), None);
+        assert_eq!(recording_for(&dir, &entry), None);
 
         // The microphone track, then the video once there is one.
         let mic = dir.join("2026-11-10-170500-mic.wav");
         std::fs::write(&mic, b"").unwrap();
-        assert_eq!(recording_for(&dir, entry.at), Some(mic));
+        assert_eq!(recording_for(&dir, &entry), Some(mic));
         let video = dir.join("2026-11-10-170500.mp4");
         std::fs::write(&video, b"").unwrap();
-        assert_eq!(recording_for(&dir, entry.at), Some(video));
+        assert_eq!(recording_for(&dir, &entry), Some(video));
         // Named a couple of seconds before the meeting's start time.
-        let later = entry.at + chrono::Duration::seconds(2);
-        assert!(recording_for(&dir, later).is_some());
-        assert_eq!(recording_for(&dir, entry.at + chrono::Duration::seconds(30)), None);
+        let mut later = entry.clone();
+        later.at = entry.at + chrono::Duration::seconds(2);
+        assert!(recording_for(&dir, &later).is_some());
+        later.at = entry.at + chrono::Duration::seconds(30);
+        assert_eq!(recording_for(&dir, &later), None);
 
         let json = serde_json::to_value(PageNote::read(&entry, &dir)).unwrap();
         assert_eq!(json["snippet"], "Se acordó el plan.");
         assert_eq!(json["summary"], "Se acordó el plan.");
         assert_eq!(json["has_recording"], true);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_video_moved_next_to_the_note_is_the_recording() {
+        let root = std::env::temp_dir().join(format!("stt-md-video-{}", std::process::id()));
+        let meetings = root.join("Reuniones/2026");
+        std::fs::create_dir_all(meetings.join("attachments")).unwrap();
+        let video = meetings.join("attachments/reunion.mp4");
+        std::fs::write(&video, b"").unwrap();
+        let mut entry = note("con video");
+        entry.note_path = meetings.join("nota.md");
+        std::fs::write(
+            &entry.note_path,
+            "---\nduration_min: 3\nvideo: \"Reuniones/2026/attachments/reunion.mp4\"\n---\n\n# T\n",
+        )
+        .unwrap();
+        // Nothing left in the recordings folder, as after the retention sweep.
+        let recordings = root.join("grabaciones");
+        assert_eq!(recording_for(&recordings, &entry), Some(video.clone()));
+
+        std::fs::remove_file(&video).unwrap();
+        assert_eq!(recording_for(&recordings, &entry), None);
+        assert_eq!(video_of("# sin front matter\nvideo: \"x.mp4\"\n"), None);
+        assert_eq!(video_of("---\nvideo: \"a \\\"b\\\".mp4\"\n---\n").as_deref(), Some("a \"b\".mp4"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
