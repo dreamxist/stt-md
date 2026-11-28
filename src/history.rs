@@ -1,7 +1,8 @@
 //! The notes this app has written, newest last, one JSON line each.
 //!
-//! The menu reads it to offer the last few meetings; nothing else keeps track
-//! of where a note went once its title came back from the summarizer.
+//! The menu reads it to offer the last few meetings and the window to list
+//! them all; nothing else keeps track of where a note went once its title
+//! came back from the summarizer.
 
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,12 @@ pub fn recent(n: usize) -> Vec<HistoryEntry> {
     recent_in(&crate::paths::history_file(), n)
 }
 
-fn append_to(path: &Path, entry: &HistoryEntry) {
+/// Every note in the file that still exists on disk, newest first.
+pub(crate) fn all_in(path: &Path) -> Vec<HistoryEntry> {
+    recent_in(path, usize::MAX)
+}
+
+pub(crate) fn append_to(path: &Path, entry: &HistoryEntry) {
     let Ok(line) = serde_json::to_string(entry) else {
         return;
     };

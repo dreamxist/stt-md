@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>stt-md</title>
 <style>
+/*fonts*/
 :root{
   --cal:#FAFAF8; --bruma:#F1F0EC; --piedra:#E3E1DB; --liquen:#9AA39C;
   --niebla:#7C8A8F; --ceniza:#5E6368; --grafito:#1D1F22;
@@ -168,6 +169,10 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
         <div class="fila"><div class="que"><b>Grabaciones guardadas</b><span id="retencion"></span></div><span class="valor" id="peso"></span><button class="boton" data-send="recordings">Mostrar</button></div>
       </div>
     </div>
+    <div class="grupo">
+      <h4>Todas <span id="n-grabaciones"></span></h4>
+      <div class="filas" id="grabadas"></div>
+    </div>
     <div class="grupo" id="g-cola">
       <h4>En proceso</h4>
       <div class="filas"><div class="fila"><div class="que"><b id="proceso-2"></b></div></div></div>
@@ -312,25 +317,87 @@ function matches(n) {
   return !query || (n.title + ' ' + n.when + ' ' + (n.summary || '')).toLowerCase().includes(query);
 }
 
+// The search runs over every note; only the rows near the top are built,
+// and the rest as the list is scrolled.
+const PAGE_ROWS = 60;
+let shown = [];
+let built = 0;
+
+function noteRow([n, i]) {
+  const li = el('li');
+  const b = li.appendChild(el('button'));
+  b.setAttribute('aria-selected', String(i === selected));
+  b.append(el('div', 't', n.title), el('div', 'm', n.when + ' · ' + n.minutes + ' min'));
+  if (n.snippet) b.append(el('div', 's', n.snippet));
+  b.onclick = () => {
+    selected = i;
+    for (const other of $('filas').querySelectorAll('[aria-selected=true]')) other.setAttribute('aria-selected', 'false');
+    b.setAttribute('aria-selected', 'true');
+    drawDetail();
+  };
+  b.ondblclick = () => send('note:' + i);
+  return li;
+}
+
+function moreNotes() {
+  const next = shown.slice(built, built + PAGE_ROWS);
+  built += next.length;
+  $('filas').append(...next.map(noteRow));
+}
+
+$('filas').onscroll = (e) => {
+  const list = e.target;
+  if (built < shown.length && list.scrollTop + list.clientHeight > list.scrollHeight - 400) moreNotes();
+};
+
 function drawNotes() {
-  const shown = notes.map((n, i) => [n, i]).filter(([n]) => matches(n));
+  shown = notes.map((n, i) => [n, i]).filter(([n]) => matches(n));
   if (!shown.some(([, i]) => i === selected)) selected = shown.length ? shown[0][1] : -1;
+  built = 0;
+  $('filas').replaceChildren();
+  $('filas').scrollTop = 0;
   if (shown.length === 0) {
-    $('filas').replaceChildren(el('li', 'vacio', notes.length ? 'Nada con ese texto.' : 'Todavía no hay notas.'));
+    $('filas').append(el('li', 'vacio', notes.length ? 'Nada con ese texto.' : 'Todavía no hay notas.'));
   } else {
-    $('filas').replaceChildren(...shown.map(([n, i]) => {
-      const li = el('li');
-      const b = li.appendChild(el('button'));
-      b.setAttribute('aria-selected', String(i === selected));
-      b.append(el('div', 't', n.title), el('div', 'm', n.when + ' · ' + n.minutes + ' min'));
-      if (n.snippet) b.append(el('div', 's', n.snippet));
-      b.onclick = () => { selected = i; drawNotes(); };
-      b.ondblclick = () => send('note:' + i);
-      return li;
-    }));
+    moreNotes();
   }
   drawDetail();
 }
+
+function drawRecordings(recordings) {
+  $('n-grabaciones').textContent = recordings.length ? '· ' + recordings.length : '';
+  if (recordings.length === 0) {
+    $('grabadas').replaceChildren(el('div', 'vacio', 'No hay grabaciones en la carpeta.'));
+    return;
+  }
+  $('grabadas').replaceChildren(...recordings.map((r, i) => {
+    const fila = el('div', 'fila');
+    const que = fila.appendChild(el('div', 'que'));
+    const datos = [r.duration, r.size, r.video ? 'Audio + pantalla' : 'Audio'].filter(Boolean).join(' · ');
+    que.append(el('b', '', r.when), el('span', 'mono', datos));
+    que.append(el('span', '', r.note ? 'Nota: ' + r.note : 'Sin nota'));
+    const nota = fila.appendChild(el('button', 'boton', 'Abrir la nota'));
+    nota.disabled = !r.note;
+    nota.onclick = () => send('recording_note:' + i);
+    const finder = fila.appendChild(el('button', 'boton', 'Mostrar en Finder'));
+    finder.onclick = () => send('recording:' + i);
+    return fila;
+  }));
+}
+
+// The two long lists come apart from the state, only when they change.
+window.sttLibrary = (l) => {
+  $('n-notas').textContent = l.notes.length ? String(l.notes.length) : '';
+  if (changed('notes', l.notes)) {
+    // The same note stays open when one is added above it.
+    const open = notes[selected];
+    notes = l.notes;
+    const again = open ? notes.findIndex((n) => n.title === open.title && n.when === open.when) : -1;
+    selected = again >= 0 ? again : 0;
+    drawNotes();
+  }
+  if (changed('recordings', l.recordings)) drawRecordings(l.recordings);
+};
 
 // The summary is Markdown; only its paragraphs, lists and headings are kept.
 function summaryNodes(text) {
@@ -411,9 +478,6 @@ window.sttRender = (s) => {
     b.onclick = () => send('retry:' + i);
     return fila;
   }));
-
-  $('n-notas').textContent = s.recent.length ? String(s.recent.length) : '';
-  if (changed('recent', s.recent)) { notes = s.recent; drawNotes(); }
 
   $('peso').textContent = s.recordings;
   $('retencion').textContent = s.keep_days ? 'Se borran a los ' + s.keep_days + ' días' : 'Se guardan hasta que las borres';

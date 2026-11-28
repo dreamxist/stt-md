@@ -7,6 +7,7 @@ pub mod config;
 pub mod control;
 pub mod history;
 pub mod jobs;
+pub mod library;
 pub mod llm;
 pub mod logging;
 pub mod meeting_detector;

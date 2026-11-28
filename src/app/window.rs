@@ -1,12 +1,13 @@
 //! The app window: everything the menubar does, with room to read it.
 //!
 //! The page is plain HTML in `ui/index.html`. Rust pushes the whole state to
-//! it as JSON on every redraw, and the page answers with one short message per
-//! click through `window.ipc.postMessage`.
+//! it as JSON on every redraw, the lists of notes and recordings when they
+//! change, and the page answers with one short message per click through
+//! `window.ipc.postMessage`.
 
 use std::path::{Path, PathBuf};
 
-use chrono::Datelike;
+use chrono::{DateTime, Datelike, Local};
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send, sel};
 use serde::Serialize;
@@ -19,6 +20,7 @@ use wry::{WebView, WebViewBuilder};
 
 use stt_md::history::HistoryEntry;
 use stt_md::jobs::Job;
+use stt_md::library::{self, Recording};
 use stt_md::paths;
 use stt_md::recording::CaptureMode;
 use stt_md::usage::month_short_es;
@@ -27,6 +29,13 @@ use super::menu::Action;
 
 const PAGE: &str = include_str!("ui/index.html");
 const PILL_PAGE: &str = include_str!("ui/pill.html");
+/// Where the pages leave room for the fonts.
+const FONTS_SLOT: &str = "/*fonts*/";
+// Both under the SIL Open Font License, which travels with them in
+// `assets/fonts`. Cut down to the Latin the app writes and to the weights the
+// pages use.
+const INTER_TIGHT: &[u8] = include_bytes!("../../assets/fonts/InterTight.woff2");
+const GEIST_MONO: &[u8] = include_bytes!("../../assets/fonts/GeistMono.woff2");
 const GRAFITO: (u8, u8, u8, u8) = (0x1D, 0x1F, 0x22, 0xFF);
 const DEFAULT_SIZE: (f64, f64) = (860.0, 600.0);
 const MIN_SIZE: (f64, f64) = (720.0, 480.0);
@@ -52,6 +61,10 @@ pub enum UiCommand {
     NoteFolder(usize),
     /// Show the meeting's recording in Finder.
     NoteRecording(usize),
+    /// Show a row of the recordings list in Finder.
+    Recording(usize),
+    /// Open the note written from a row of the recordings list.
+    RecordingNote(usize),
     Retry(usize),
     ShowNotesFolder,
     EditConfig,
@@ -81,6 +94,8 @@ impl UiCommand {
             ("note", Some(_)) => Self::OpenNote(index()?),
             ("note_folder", Some(_)) => Self::NoteFolder(index()?),
             ("note_recording", Some(_)) => Self::NoteRecording(index()?),
+            ("recording", Some(_)) => Self::Recording(index()?),
+            ("recording_note", Some(_)) => Self::RecordingNote(index()?),
             ("retry", Some(_)) => Self::Retry(index()?),
             ("notes_folder", None) => Self::ShowNotesFolder,
             ("config", None) => Self::EditConfig,
@@ -97,12 +112,19 @@ impl UiCommand {
     }
 
     /// The menu action this click stands for, so the window and the menu run
-    /// the same code. `recent` and `failed` are the lists the page was last
-    /// given; a position outside them is a click on a row that is gone.
-    /// `Ready`, `Close` and `Drag` are about the window itself and have no
-    /// action.
-    pub fn action(self, recent: &[HistoryEntry], failed: &[Job]) -> Option<Action> {
+    /// the same code. `recent`, `failed` and `recordings` are the lists the
+    /// page was last given; a position outside them is a click on a row that
+    /// is gone. `Ready`, `Close` and `Drag` are about the window itself and
+    /// have no action.
+    pub fn action(
+        self,
+        recent: &[HistoryEntry],
+        failed: &[Job],
+        recordings: &[RecordingRow],
+    ) -> Option<Action> {
         Some(match self {
+            Self::Recording(i) => Action::Reveal(recordings.get(i)?.file.clone()),
+            Self::RecordingNote(i) => Action::OpenNote(recordings.get(i)?.note.clone()?),
             Self::Ready | Self::Close | Self::Drag => return None,
             Self::Show => Action::ShowWindow,
             Self::NoteFolder(i) => Action::Reveal(recent.get(i)?.note_path.clone()),
@@ -124,8 +146,9 @@ impl UiCommand {
     }
 }
 
-/// Everything the page draws. It is sent whole on every push, so the page
-/// keeps no state of its own and a reload shows the truth.
+/// Everything the page draws but the two long lists, which travel apart in
+/// [`Library`]. It is sent whole on every push, so the page keeps no state of
+/// its own and a reload shows the truth.
 #[derive(Debug, Clone, Serialize)]
 pub struct PageState {
     pub version: &'static str,
@@ -138,7 +161,6 @@ pub struct PageState {
     pub video_supported: bool,
     pub processing: Option<String>,
     pub failed: Vec<PageFailed>,
-    pub recent: Vec<PageNote>,
     pub summary: String,
     pub spend: String,
     pub has_key: bool,
@@ -184,16 +206,21 @@ pub struct PageNote {
     pub has_recording: bool,
 }
 
+/// "10 nov 17:05", with the year when it is not `this_year`: the lists go
+/// back as far as the notes do.
+fn when_es(at: DateTime<Local>, this_year: i32) -> String {
+    let when = format!("{} {} {}", at.day(), month_short_es(at.date_naive()), at.format("%H:%M"));
+    match at.year() == this_year {
+        true => when,
+        false => format!("{when} {}", at.year()),
+    }
+}
+
 impl From<&HistoryEntry> for PageNote {
     fn from(entry: &HistoryEntry) -> Self {
         Self {
+            when: when_es(entry.at, Local::now().year()),
             title: entry.title.clone(),
-            when: format!(
-                "{} {} {}",
-                entry.at.day(),
-                month_short_es(entry.at.date_naive()),
-                entry.at.format("%H:%M")
-            ),
             minutes: entry.duration_min,
             snippet: String::new(),
             summary: String::new(),
@@ -202,18 +229,39 @@ impl From<&HistoryEntry> for PageNote {
     }
 }
 
+/// What only the disk knows about a note.
+struct NoteFiles {
+    summary: String,
+    /// The screen video, which the note pipeline moves next to the note.
+    video: Option<PathBuf>,
+    /// The meeting's audio, while it is still in the recordings folder.
+    audio: Option<PathBuf>,
+}
+
+impl NoteFiles {
+    fn read(recordings: &Path, entry: &HistoryEntry) -> Self {
+        let text = std::fs::read_to_string(&entry.note_path).unwrap_or_default();
+        // The video's path is relative to the folder the notes hang from,
+        // which is one of the note's ancestors.
+        let video = video_of(&text).and_then(|rel| {
+            entry.note_path.ancestors().skip(1).map(|dir| dir.join(&rel)).find(|p| p.is_file())
+        });
+        let audio = library::field(&text, "audio")
+            .map(|name| recordings.join(name))
+            .filter(|path| path.is_file())
+            .or_else(|| stamped_recording(recordings, entry));
+        Self { summary: summary_of(&text), video, audio }
+    }
+}
+
 impl PageNote {
     /// The row with what only the disk knows: the summary written in the
-    /// note and whether its recording is still around. Called when the list
-    /// changes, not on every redraw.
-    pub fn read(entry: &HistoryEntry, recordings: &Path) -> Self {
-        let summary = std::fs::read_to_string(&entry.note_path)
-            .map(|text| summary_of(&text))
-            .unwrap_or_default();
+    /// note and whether its recording is still around.
+    fn with(entry: &HistoryEntry, files: &NoteFiles) -> Self {
         Self {
-            snippet: snippet_of(&summary),
-            summary,
-            has_recording: recording_for(recordings, entry).is_some(),
+            snippet: snippet_of(&files.summary),
+            summary: files.summary.clone(),
+            has_recording: files.video.is_some() || files.audio.is_some(),
             ..Self::from(entry)
         }
     }
@@ -242,44 +290,153 @@ fn snippet_of(summary: &str) -> String {
         .collect()
 }
 
-/// The recording of a meeting, if it is still on disk: its video, which the
-/// note pipeline moves next to the note, else the microphone track in the
-/// recordings folder. Files there are named after the second the capture
-/// started, which is a moment before the meeting's own start time is taken.
+/// The recording of a meeting, if it is still on disk: its video, else its
+/// audio in the recordings folder.
 pub fn recording_for(recordings: &Path, entry: &HistoryEntry) -> Option<PathBuf> {
-    placed_video(&entry.note_path).or_else(|| {
-        (0..=RECORDING_LEAD_SECS).find_map(|back| {
-            let base = (entry.at - chrono::Duration::seconds(back))
-                .format("%Y-%m-%d-%H%M%S")
-                .to_string();
-            [".mp4", "-mic.wav", ".wav"]
-                .iter()
-                .map(|suffix| recordings.join(format!("{base}{suffix}")))
-                .find(|path| path.exists())
-        })
+    let files = NoteFiles::read(recordings, entry);
+    files.video.or(files.audio)
+}
+
+/// For a note that does not name its audio. Files in the recordings folder
+/// are named after the second the capture started, which is a moment before
+/// the meeting's own start time is taken.
+fn stamped_recording(recordings: &Path, entry: &HistoryEntry) -> Option<PathBuf> {
+    (0..=RECORDING_LEAD_SECS).find_map(|back| {
+        let base = (entry.at - chrono::Duration::seconds(back))
+            .format("%Y-%m-%d-%H%M%S")
+            .to_string();
+        [".mp4", "-mic.wav", ".wav"]
+            .iter()
+            .map(|suffix| recordings.join(format!("{base}{suffix}")))
+            .find(|path| path.exists())
     })
 }
 
-/// The video named in the note's front matter. Its path is relative to the
-/// folder the notes hang from, which is one of the note's ancestors.
-fn placed_video(note: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(note).ok()?;
-    let rel = video_of(&text)?;
-    note.ancestors().skip(1).map(|dir| dir.join(&rel)).find(|path| path.is_file())
+fn video_of(note: &str) -> Option<String> {
+    library::field(note, "video")
 }
 
-fn video_of(note: &str) -> Option<String> {
-    let mut lines = note.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
+/// A row of the recordings list, as the page draws it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PageRecording {
+    pub when: String,
+    /// "41 min"; empty while the recording is being written.
+    pub duration: String,
+    pub size: String,
+    pub video: bool,
+    /// Title of the note written from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// What a click on a row of the recordings list needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingRow {
+    pub file: PathBuf,
+    pub note: Option<PathBuf>,
+}
+
+fn duration_es(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        _ => format!("{} h {:02} min", secs / 3600, secs % 3600 / 60),
     }
-    let value = lines
-        .take_while(|l| l.trim() != "---")
-        .find_map(|l| l.strip_prefix("video: "))?
-        .trim();
-    let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
-    let value = value.replace("\\\"", "\"").replace("\\\\", "\\");
-    (!value.is_empty()).then_some(value)
+}
+
+fn size_es(bytes: u64) -> String {
+    let (value, unit) = match bytes as f64 {
+        b if b >= 1e9 => (b / 1e9, "GB"),
+        b => (b / 1e6, "MB"),
+    };
+    format!("{} {unit}", format!("{value:.1}").replace('.', ","))
+}
+
+/// The two long lists of the window: every note and every recording. They
+/// are read off the main thread and handed to the page whole when they
+/// change, apart from the state that goes every second.
+#[derive(Debug, Clone, Default)]
+pub struct Library {
+    /// In the order of the page's rows, so a click's position finds its note.
+    pub notes: Vec<HistoryEntry>,
+    pub recordings: Vec<RecordingRow>,
+    /// `{notes, recordings}` as the page reads it.
+    pub json: String,
+}
+
+impl Library {
+    pub fn load(history_file: &Path, notes_root: &Path, recordings_dir: &Path) -> Self {
+        let notes = library::notes(history_file, notes_root);
+        let files: Vec<NoteFiles> =
+            notes.iter().map(|entry| NoteFiles::read(recordings_dir, entry)).collect();
+        let page_notes: Vec<PageNote> =
+            notes.iter().zip(&files).map(|(entry, files)| PageNote::with(entry, files)).collect();
+        let found = library::recordings(recordings_dir);
+        let (recordings, page_recordings): (Vec<_>, Vec<_>) =
+            found.iter().filter_map(|r| recording_row(r, &notes, &files)).unzip();
+        #[derive(Serialize)]
+        struct Page<'a> {
+            notes: &'a [PageNote],
+            recordings: &'a [PageRecording],
+        }
+        let json = serde_json::to_string(&Page { notes: &page_notes, recordings: &page_recordings })
+            .unwrap_or_else(|_| "null".to_string());
+        Self { notes, recordings, json }
+    }
+}
+
+fn recording_row(
+    recording: &Recording,
+    notes: &[HistoryEntry],
+    files: &[NoteFiles],
+) -> Option<(RecordingRow, PageRecording)> {
+    let note = files
+        .iter()
+        .position(|f| f.audio.as_ref().is_some_and(|audio| recording.files.contains(audio)));
+    Some((
+        RecordingRow {
+            file: recording.files.first()?.clone(),
+            note: note.map(|i| notes[i].note_path.clone()),
+        },
+        PageRecording {
+            when: when_es(recording.at, Local::now().year()),
+            duration: recording.secs.map(duration_es).unwrap_or_default(),
+            size: size_es(recording.bytes),
+            // The video leaves the folder once its note is written.
+            video: recording.video || note.is_some_and(|i| files[i].video.is_some()),
+            note: note.map(|i| notes[i].title.clone()),
+        },
+    ))
+}
+
+/// The page with the two fonts written into it, so it draws the same on a
+/// machine that does not have them installed. A page given as a string has
+/// nowhere to fetch them from.
+fn with_fonts(page: &str) -> String {
+    let face = |family: &str, weight: &str, font: &[u8]| {
+        format!(
+            "@font-face{{font-family:'{family}';font-weight:{weight};font-style:normal;\
+             src:url(data:font/woff2;base64,{}) format('woff2')}}",
+            base64(font)
+        )
+    };
+    let faces = face("Inter Tight", "400 500", INTER_TIGHT) + &face("Geist Mono", "400", GEIST_MONO);
+    page.replacen(FONTS_SLOT, &faces, 1)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            out.push(match i <= chunk.len() {
+                true => ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char,
+                false => '=',
+            });
+        }
+    }
+    out
 }
 
 /// Top-left corner that centres a window on a screen, all in points.
@@ -368,7 +525,7 @@ impl AppWindow {
         }
         let window = builder.build(target)?;
         let webview = WebViewBuilder::new()
-            .with_html(PAGE)
+            .with_html(with_fonts(PAGE))
             .with_background_color(CAL)
             .with_ipc_handler(move |request: Request<String>| on_message(request.into_body()))
             .build(&window)?;
@@ -390,7 +547,22 @@ impl AppWindow {
             let _: () = msg_send![ns_window, orderFrontRegardless];
         }
         activate_app();
-        self.window.set_focus();
+        self.make_key();
+    }
+
+    /// Asks for key now: tao's `set_focus` only queues the request, so the
+    /// window is not key yet when it returns.
+    pub fn make_key(&self) {
+        unsafe {
+            let ns_window = self.window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        }
+    }
+
+    /// Key is only granted once the app is the active one, which macOS
+    /// decides a moment after it is asked.
+    pub fn is_key(&self) -> bool {
+        self.window.is_focused()
     }
 
     /// Where the window ended up, for the log.
@@ -437,6 +609,17 @@ impl AppWindow {
     /// to serialize arrives as `null` and is skipped by the same guard.
     pub fn push(&self, state: &PageState) {
         push_state(&self.webview, state);
+    }
+
+    /// The lists of notes and recordings, when they change or the page asks.
+    pub fn library(&self, library: &Library) {
+        let script = format!(
+            "(l => l && window.sttLibrary && window.sttLibrary(l))({});",
+            if library.json.is_empty() { "null" } else { &library.json }
+        );
+        if let Err(e) = self.webview.evaluate_script(&script) {
+            eprintln!("[stt-md] could not update the window's lists: {e}");
+        }
     }
 
     /// Only the microphone level, between two full states, so the meter
@@ -491,7 +674,7 @@ impl Pill {
         }
         let window = builder.build(target)?;
         let webview = WebViewBuilder::new()
-            .with_html(PILL_PAGE)
+            .with_html(with_fonts(PILL_PAGE))
             .with_background_color(GRAFITO)
             .with_ipc_handler(move |request: Request<String>| on_message(request.into_body()))
             .build(&window)?;
@@ -552,7 +735,6 @@ mod tests {
             video_supported: true,
             processing: None,
             failed: vec![PageFailed::from(&failed_job(3))],
-            recent: vec![PageNote::from(&note("Seguimiento semanal"))],
             summary: "Resumen: local (modelo)".to_string(),
             spend: "Gasto Gemini nov: US$0,00 · 0 resúmenes".to_string(),
             has_key: false,
@@ -570,7 +752,7 @@ mod tests {
         let keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
         let mut expected = vec![
             "version", "recording", "timer", "source", "hotkey", "mode", "video_supported", "processing",
-            "failed", "recent", "summary", "spend", "has_key", "recordings", "level", "pill", "keep_days",
+            "failed", "summary", "spend", "has_key", "recordings", "level", "pill", "keep_days",
             "notes_dir",
         ];
         expected.sort_unstable();
@@ -588,9 +770,16 @@ mod tests {
         // Nothing in the queue is `null`, which the page reads as "no line".
         assert!(json["processing"].is_null());
         assert_eq!(json["failed"], serde_json::json!([{ "label": "10 nov 09:03" }]));
+        let row = note("Seguimiento semanal");
+        assert_eq!(when_es(row.at, 2026), "10 nov 17:05");
+        assert_eq!(when_es(row.at, 2027), "10 nov 17:05 2026");
         assert_eq!(
-            json["recent"],
-            serde_json::json!([{ "title": "Seguimiento semanal", "when": "10 nov 17:05", "minutes": 32 }])
+            serde_json::to_value(PageNote::from(&row)).unwrap(),
+            serde_json::json!({
+                "title": "Seguimiento semanal",
+                "when": when_es(row.at, Local::now().year()),
+                "minutes": 32,
+            })
         );
     }
 
@@ -599,45 +788,45 @@ mod tests {
         let recent = [note("primera"), note("segunda")];
         let failed = [failed_job(1), failed_job(2)];
 
-        match UiCommand::OpenNote(1).action(&recent, &failed) {
+        match UiCommand::OpenNote(1).action(&recent, &failed, &[]) {
             Some(Action::OpenNote(path)) => assert_eq!(path, recent[1].note_path),
             other => panic!("unexpected {other:?}"),
         }
-        match UiCommand::Retry(0).action(&recent, &failed) {
+        match UiCommand::Retry(0).action(&recent, &failed, &[]) {
             Some(Action::Retry(job)) => assert_eq!(job, failed[0]),
             other => panic!("unexpected {other:?}"),
         }
         // A row that went away between the push and the click.
-        assert!(UiCommand::OpenNote(2).action(&recent, &failed).is_none());
-        assert!(UiCommand::Retry(2).action(&recent, &failed).is_none());
-        assert!(UiCommand::OpenNote(0).action(&[], &[]).is_none());
-        assert!(UiCommand::Retry(0).action(&[], &[]).is_none());
+        assert!(UiCommand::OpenNote(2).action(&recent, &failed, &[]).is_none());
+        assert!(UiCommand::Retry(2).action(&recent, &failed, &[]).is_none());
+        assert!(UiCommand::OpenNote(0).action(&[], &[], &[]).is_none());
+        assert!(UiCommand::Retry(0).action(&[], &[], &[]).is_none());
     }
 
     #[test]
     fn every_other_click_is_a_menu_action() {
         let (recent, failed) = ([note("a")], [failed_job(1)]);
-        assert!(matches!(UiCommand::Toggle.action(&recent, &failed), Some(Action::Toggle)));
+        assert!(matches!(UiCommand::Toggle.action(&recent, &failed, &[]), Some(Action::Toggle)));
         assert!(matches!(
-            UiCommand::SetCaptureMode(CaptureMode::AudioVideo).action(&recent, &failed),
+            UiCommand::SetCaptureMode(CaptureMode::AudioVideo).action(&recent, &failed, &[]),
             Some(Action::SetCaptureMode(CaptureMode::AudioVideo))
         ));
-        assert!(matches!(UiCommand::Quit.action(&recent, &failed), Some(Action::Quit)));
+        assert!(matches!(UiCommand::Quit.action(&recent, &failed, &[]), Some(Action::Quit)));
         // These two are about the window, not the app.
-        assert!(UiCommand::Ready.action(&recent, &failed).is_none());
-        assert!(UiCommand::Close.action(&recent, &failed).is_none());
-        assert!(UiCommand::Drag.action(&recent, &failed).is_none());
-        assert!(matches!(UiCommand::Show.action(&recent, &failed), Some(Action::ShowWindow)));
+        assert!(UiCommand::Ready.action(&recent, &failed, &[]).is_none());
+        assert!(UiCommand::Close.action(&recent, &failed, &[]).is_none());
+        assert!(UiCommand::Drag.action(&recent, &failed, &[]).is_none());
+        assert!(matches!(UiCommand::Show.action(&recent, &failed, &[]), Some(Action::ShowWindow)));
     }
 
     #[test]
     fn a_note_row_reveals_its_file() {
         let recent = [note("primera"), note("segunda")];
-        match UiCommand::NoteFolder(1).action(&recent, &[]) {
+        match UiCommand::NoteFolder(1).action(&recent, &[], &[]) {
             Some(Action::Reveal(path)) => assert_eq!(path, recent[1].note_path),
             other => panic!("unexpected {other:?}"),
         }
-        assert!(UiCommand::NoteFolder(2).action(&recent, &[]).is_none());
+        assert!(UiCommand::NoteFolder(2).action(&recent, &[], &[]).is_none());
         assert_eq!(UiCommand::parse("note_folder:1"), Some(UiCommand::NoteFolder(1)));
         assert_eq!(UiCommand::parse("note_recording:0"), Some(UiCommand::NoteRecording(0)));
         assert_eq!(UiCommand::parse("note_recording:x"), None);
@@ -663,7 +852,7 @@ mod tests {
         entry.note_path = dir.join("nota.md");
         std::fs::write(&entry.note_path, "# T\n\n## Resumen\n\nSe acordó el plan.\n\n## Personas\n").unwrap();
 
-        let bare = PageNote::read(&entry, &dir);
+        let bare = PageNote::with(&entry, &NoteFiles::read(&dir, &entry));
         assert_eq!(bare.snippet, "Se acordó el plan.");
         assert!(!bare.has_recording);
         assert_eq!(recording_for(&dir, &entry), None);
@@ -682,7 +871,7 @@ mod tests {
         later.at = entry.at + chrono::Duration::seconds(30);
         assert_eq!(recording_for(&dir, &later), None);
 
-        let json = serde_json::to_value(PageNote::read(&entry, &dir)).unwrap();
+        let json = serde_json::to_value(PageNote::with(&entry, &NoteFiles::read(&dir, &entry))).unwrap();
         assert_eq!(json["snippet"], "Se acordó el plan.");
         assert_eq!(json["summary"], "Se acordó el plan.");
         assert_eq!(json["has_recording"], true);
@@ -712,6 +901,108 @@ mod tests {
         assert_eq!(video_of("# sin front matter\nvideo: \"x.mp4\"\n"), None);
         assert_eq!(video_of("---\nvideo: \"a \\\"b\\\".mp4\"\n---\n").as_deref(), Some("a \"b\".mp4"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_lists_cover_every_note_and_recording() {
+        let root = std::env::temp_dir().join(format!("stt-md-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (notes, recordings) = (root.join("notas"), root.join("grabaciones"));
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&recordings).unwrap();
+        let front = |day: u32, audio: &str| {
+            format!(
+                "---\ndate: 2025-02-{day:02}\ntime: 10:00\ntitle: \"Reunión {day}\"\nduration_min: 20\n\
+                 audio: {audio}\nsource: stt-md\n---\n\n## Resumen\n\nPunto {day}.\n"
+            )
+        };
+        // More notes than the menu ever shows, none of them in the history.
+        for day in 1..=12 {
+            std::fs::write(notes.join(format!("{day}.md")), front(day, &format!("2025-02-{day:02}-095958-mic.wav"))).unwrap();
+        }
+        std::fs::write(recordings.join("2025-02-12-095958-mic.wav"), b"").unwrap();
+        std::fs::write(recordings.join("2025-02-12-095958-sys.wav"), b"").unwrap();
+        std::fs::write(recordings.join("2025-03-01-080000.mp4"), vec![0u8; 2_500_000]).unwrap();
+
+        let library = Library::load(&root.join("history.jsonl"), &notes, &recordings);
+        assert_eq!(library.notes.len(), 12);
+        assert_eq!(library.notes[0].title, "Reunión 12");
+        assert_eq!(library.notes[11].title, "Reunión 1");
+        assert_eq!(
+            library.recordings,
+            vec![
+                RecordingRow { file: recordings.join("2025-03-01-080000.mp4"), note: None },
+                RecordingRow {
+                    file: recordings.join("2025-02-12-095958-mic.wav"),
+                    note: Some(notes.join("12.md")),
+                },
+            ]
+        );
+
+        let when = |month, day, hour, minute| {
+            when_es(Local.with_ymd_and_hms(2025, month, day, hour, minute, 0).unwrap(), Local::now().year())
+        };
+        let json: serde_json::Value = serde_json::from_str(&library.json).unwrap();
+        assert_eq!(json["notes"].as_array().unwrap().len(), 12);
+        assert_eq!(json["notes"][0]["snippet"], "Punto 12.");
+        assert_eq!(json["notes"][0]["has_recording"], true);
+        assert!(json["notes"][1].get("has_recording").is_none());
+        assert_eq!(
+            json["recordings"],
+            serde_json::json!([
+                { "when": when(3, 1, 8, 0), "duration": "", "size": "2,5 MB", "video": true },
+                { "when": when(2, 12, 9, 59), "duration": "", "size": "0,0 MB", "video": false, "note": "Reunión 12" },
+            ])
+        );
+        for key in ["when", "duration", "size", "video", "note"] {
+            assert!(PAGE.contains(&format!("r.{key}")), "the page never reads «{key}» of a recording");
+        }
+
+        match UiCommand::Recording(1).action(&[], &[], &library.recordings) {
+            Some(Action::Reveal(path)) => assert_eq!(path, recordings.join("2025-02-12-095958-mic.wav")),
+            other => panic!("unexpected {other:?}"),
+        }
+        match UiCommand::RecordingNote(1).action(&[], &[], &library.recordings) {
+            Some(Action::OpenNote(path)) => assert_eq!(path, notes.join("12.md")),
+            other => panic!("unexpected {other:?}"),
+        }
+        // A recording without a note, and a row that is gone.
+        assert!(UiCommand::RecordingNote(0).action(&[], &[], &library.recordings).is_none());
+        assert!(UiCommand::Recording(2).action(&[], &[], &library.recordings).is_none());
+        assert_eq!(UiCommand::parse("recording:4"), Some(UiCommand::Recording(4)));
+        assert_eq!(UiCommand::parse("recording_note:0"), Some(UiCommand::RecordingNote(0)));
+        assert_eq!(UiCommand::parse("recording"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn durations_and_sizes_read_as_the_menu_writes_them() {
+        assert_eq!(duration_es(45), "45 s");
+        assert_eq!(duration_es(60 * 41 + 30), "41 min");
+        assert_eq!(duration_es(3600 + 5 * 60), "1 h 05 min");
+        assert_eq!(size_es(12_340_000), "12,3 MB");
+        assert_eq!(size_es(1_250_000_000), "1,2 GB");
+    }
+
+    #[test]
+    fn the_pages_carry_their_fonts() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xFB, 0xFF, 0xFE]), "+//+");
+        for page in [PAGE, PILL_PAGE] {
+            assert_eq!(page.matches(FONTS_SLOT).count(), 1);
+            let page = with_fonts(page);
+            assert!(!page.contains(FONTS_SLOT));
+            assert!(page.contains("font-family:'Inter Tight';font-weight:400 500"));
+            assert!(page.contains("font-family:'Geist Mono';font-weight:400"));
+        }
+        // WOFF2, not the full TTF: the page is parsed every time a window opens.
+        for font in [INTER_TIGHT, GEIST_MONO] {
+            assert_eq!(&font[..4], b"wOF2");
+            assert!(font.len() < 100_000);
+        }
     }
 
     #[test]
@@ -761,12 +1052,16 @@ mod tests {
         for word in [
             "ready", "toggle", "notes_folder", "config", "log", "recordings", "key", "remove_key", "close",
             "quit", "drag",
+            "note:", "note_folder:", "note_recording:", "recording:", "recording_note:", "retry:",
         ] {
             // Sent from a script, or named by the button that sends it.
+            // An indexed message is put together from its name and the row.
             let sent = PAGE.contains(&format!("'{word}'"))
+                || PAGE.contains(&format!("'{}'", word.trim_end_matches(':')))
                 || PAGE.contains(&format!("data-send=\"{word}\""));
             assert!(sent, "the page never sends «{word}»");
-            assert!(UiCommand::parse(word).is_some(), "«{word}» does not parse");
+            let message = if word.ends_with(':') { format!("{word}0") } else { word.to_string() };
+            assert!(UiCommand::parse(&message).is_some(), "«{word}» does not parse");
         }
     }
 }

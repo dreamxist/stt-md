@@ -29,10 +29,9 @@ use tray_icon::TrayIcon;
 
 use app::icon;
 use app::menu::{pretty_hotkey, Action, AppMenu, RECENT_NOTES};
-use app::window::{AppWindow, PageFailed, PageNote, PageState, Pill, UiCommand};
+use app::window::{AppWindow, Library, PageFailed, PageState, Pill, UiCommand};
 use app_state::AppState;
 use config::{Config, OutputMode};
-use history::HistoryEntry;
 use jobs::{Job, JobEvent, JobStatus, SharedConfig};
 use pipeline::{RecordingInput, Stage};
 use recording::{CaptureMode, RecordingSession};
@@ -51,8 +50,8 @@ const TICK_BUSY: Duration = Duration::from_millis(500);
 const TICK_IDLE: Duration = Duration::from_secs(2);
 /// While a level meter is on screen.
 const TICK_METER: Duration = Duration::from_millis(100);
-/// How many notes the window lists; the menu shows the first few of them.
-const WINDOW_NOTES: usize = 60;
+/// How long a new window is given to become key before its frame is logged.
+const KEY_WAIT: Duration = Duration::from_secs(2);
 const CONFIG_CHECK: Duration = Duration::from_secs(2);
 const SPEND_REFRESH: Duration = Duration::from_secs(60);
 
@@ -363,11 +362,17 @@ struct App {
     /// inside the webview's own handler; `tick` acts on them.
     open_window: bool,
     close_window: bool,
-    /// The notes the page was last given, so `note:<i>` finds its path.
-    recent: Vec<HistoryEntry>,
-    /// The same notes as the page gets them, read from disk when the list
-    /// changes rather than on every redraw.
-    page_notes: Vec<PageNote>,
+    /// The notes and recordings the page was last given, so `note:<i>` and
+    /// `recording:<i>` find their paths.
+    library: Library,
+    /// The lists are read on another thread: every note in the folder is a
+    /// lot of files to open from the loop the menubar depends on.
+    library_tx: Sender<(u64, Library)>,
+    library_rx: Receiver<(u64, Library)>,
+    /// Number of the latest read asked for; an older one arriving late is dropped.
+    library_seq: u64,
+    /// Set while a new window has not been seen to be key yet.
+    window_shown_at: Option<Instant>,
     /// What the Resumen and Ajustes items say, kept for the window: reading
     /// the Keychain or sizing a folder on every redraw would be wasteful.
     summary_text: String,
@@ -481,6 +486,7 @@ fn run() -> anyhow::Result<()> {
     // reports back here; menu items can only be touched from the event loop.
     let (key_tx, key_rx) = unbounded::<()>();
     let (ui_tx, ui_rx) = unbounded::<String>();
+    let (library_tx, library_rx) = unbounded::<(u64, Library)>();
 
     let mut app = App {
         cfg,
@@ -509,13 +515,16 @@ fn run() -> anyhow::Result<()> {
         key_rx,
         window: None,
         pill: None,
-        page_notes: Vec::new(),
+        library: Library::default(),
+        library_tx,
+        library_rx,
+        library_seq: 0,
+        window_shown_at: None,
         ui_tx,
         ui_rx,
         proxy,
         open_window: false,
         close_window: false,
-        recent: Vec::new(),
         summary_text: String::new(),
         spend_text: String::new(),
         has_key: false,
@@ -645,12 +654,21 @@ impl App {
                 return true;
             }
         }
+        while let Ok((seq, library)) = self.library_rx.try_recv() {
+            if seq == self.library_seq {
+                self.library = library;
+                if let Some(window) = &self.window {
+                    window.library(&self.library);
+                }
+            }
+        }
         if std::mem::take(&mut self.close_window) {
             self.hide_window(target);
         }
         if std::mem::take(&mut self.open_window) {
             self.show_window(target);
         }
+        self.log_window_once_key();
         self.sync_pill(target);
         self.push_level();
 
@@ -772,7 +790,11 @@ impl App {
     /// A click in the window. Returns `true` when it is to quit.
     fn handle_ui(&mut self, command: UiCommand) -> bool {
         match command {
-            UiCommand::Ready => {}
+            UiCommand::Ready => {
+                if let Some(window) = &self.window {
+                    window.library(&self.library);
+                }
+            }
             UiCommand::Close => self.close_window = true,
             // The window and the pill are never up together.
             UiCommand::Drag => {
@@ -784,7 +806,7 @@ impl App {
                 return false;
             }
             command => {
-                if let Some(action) = command.action(&self.recent, &self.failed)
+                if let Some(action) = command.action(&self.library.notes, &self.failed, &self.library.recordings)
                     && self.handle(action)
                 {
                     return true;
@@ -821,10 +843,30 @@ impl App {
         if let Some(window) = &self.window {
             window.present();
             if opening {
-                println!("[stt-md] window opened: {}", window.frame_line());
+                // Logged from `tick` once the window is key: macOS makes the
+                // app active, and with it the window key, a moment after it
+                // is asked.
+                self.window_shown_at = Some(Instant::now());
+                // Files written by other programs since the last read.
+                self.reload_library();
             }
         }
         self.redraw();
+    }
+
+    fn log_window_once_key(&mut self) {
+        let (Some(shown_at), Some(window)) = (self.window_shown_at, &self.window) else {
+            self.window_shown_at = None;
+            return;
+        };
+        if window.is_key() || shown_at.elapsed() >= KEY_WAIT {
+            println!("[stt-md] window opened: {}", window.frame_line());
+            self.window_shown_at = None;
+        } else {
+            // Asked again: the first request is dropped when it arrives
+            // before the app is active.
+            window.make_key();
+        }
     }
 
     /// Closes the window; the app goes back to living in the menubar only.
@@ -1308,7 +1350,6 @@ impl App {
             video_supported: self.video_supported,
             processing: self.processing_line(),
             failed: self.failed.iter().map(PageFailed::from).collect(),
-            recent: self.page_notes.clone(),
             summary: self.summary_text.clone(),
             spend: self.spend_text.clone(),
             has_key: self.has_key,
@@ -1355,10 +1396,21 @@ impl App {
     }
 
     fn refresh_recent(&mut self) {
-        self.recent = history::recent(WINDOW_NOTES);
-        let recordings = paths::recordings_dir();
-        self.page_notes = self.recent.iter().map(|e| PageNote::read(e, &recordings)).collect();
-        self.menu.set_recent(&self.recent[..self.recent.len().min(RECENT_NOTES)]);
+        self.menu.set_recent(&history::recent(RECENT_NOTES));
+        self.reload_library();
+    }
+
+    /// Reads the window's lists again, off the loop; `tick` picks them up.
+    fn reload_library(&mut self) {
+        self.library_seq += 1;
+        let (seq, tx, proxy, cfg) =
+            (self.library_seq, self.library_tx.clone(), self.proxy.clone(), self.config());
+        std::thread::spawn(move || {
+            let library =
+                Library::load(&paths::history_file(), cfg.notes_root(), &paths::recordings_dir());
+            let _ = tx.send((seq, library));
+            let _ = proxy.send_event(());
+        });
     }
 
     fn refresh_failed(&mut self) {
@@ -1375,6 +1427,7 @@ impl App {
         self.menu
             .recordings
             .set_text(format!("Mostrar grabaciones ({})", self.recordings_text));
+        self.reload_library();
     }
 }
 

@@ -46,8 +46,8 @@ A 3 MB macOS menubar app that turns your meetings into structured Markdown notes
 Además del menú, stt-md tiene una ventana de escritorio (860×600, con barra lateral) desde la que se hace todo lo que hace el menú:
 
 - **Inicio:** el botón de grabar al centro, el modo (Solo audio / Audio + pantalla), el atajo global, el reloj y el nivel del micrófono en vivo.
-- **Notas:** el historial con buscador; cada fila tiene título, fecha, duración y la primera línea del resumen. A la derecha, el resumen y botones para abrir la nota, mostrarla en su carpeta y mostrar la grabación.
-- **Grabaciones:** cuánto ocupa la carpeta, lo que está en proceso y las reuniones sin procesar, con «Reintentar».
+- **Notas:** todo el historial, de la más nueva a la más antigua, con un buscador que cubre todas las notas (también las que están en la carpeta de notas y no en el historial reciente); cada fila tiene título, fecha, duración y la primera línea del resumen. A la derecha, el resumen y botones para abrir la nota, mostrarla en su carpeta y mostrar la grabación.
+- **Grabaciones:** cuánto ocupa la carpeta y la lista de grabaciones: fecha, duración, tamaño, si es audio o audio + pantalla y la nota que salió de ella, con botones para mostrarla en Finder y abrir la nota. Desde la ventana no se borra nada. También lo que está en proceso y las reuniones sin procesar, con «Reintentar».
 - **Resumen y gasto:** el modelo que resume, la API key y el gasto del mes.
 - **Configuración:** filas agrupadas para el modo de captura, la API key, la carpeta de notas, `config.toml` y el log.
 
@@ -61,7 +61,7 @@ Cómo se comporta:
 
 Con `recording_pill = true` en `config.toml`, mientras se graba con la ventana cerrada aparece una píldora flotante, siempre encima, con el reloj, el nivel y un botón para detener; doble clic en ella abre la ventana.
 
-La ventana usa la paleta ZUPAL (Cal, Bruma, Piedra, Liquen, Niebla, Ceniza, Grafito) y son dos páginas HTML (`src/app/ui/index.html` y `pill.html`) dentro del WebKit del sistema.
+La ventana usa la paleta ZUPAL (Cal, Bruma, Piedra, Liquen, Niebla, Ceniza, Grafito) y son dos páginas HTML (`src/app/ui/index.html` y `pill.html`) dentro del WebKit del sistema. Inter Tight y Geist Mono van dentro de la app (`assets/fonts`, recortadas al alfabeto latino), así que se ve igual en un Mac que no las tiene instaladas.
 
 ### El ícono
 
@@ -450,6 +450,8 @@ PRs welcome — especially for translations, alternative vault layouts, or the W
 ## License
 
 [MIT](./LICENSE) — do whatever you want, no warranty.
+
+The bundled fonts, Inter Tight and Geist Mono, are under the SIL Open Font License 1.1; their licenses are in [`assets/fonts`](./assets/fonts).
 
 ## Acknowledgements
 
