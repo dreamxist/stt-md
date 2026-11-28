@@ -41,6 +41,21 @@ A 3 MB macOS menubar app that turns your meetings into structured Markdown notes
               └────────────────────────────────────────────────┘
 ```
 
+## La ventana
+
+Además del menú, stt-md tiene una ventana que muestra lo mismo con más espacio y desde la que se hace todo lo que hace el menú: empezar y detener, elegir entre audio y audio + pantalla, abrir las notas recientes, reintentar una reunión sin procesar, y los ajustes (API key, `config.toml`, log, grabaciones).
+
+- **Abrirla:** «Abrir ventana de stt-md» en el menú, `stt-md show` desde una terminal, o abrir stt-md otra vez desde Spotlight, Finder o el Launchpad mientras ya está corriendo.
+- **Mientras está abierta** la app aparece en el Dock y en Cmd-Tab. Al cerrarla (botón rojo o ⌘W) vuelve a vivir solo en la menubar; la grabación y la cola siguen igual.
+- **Al iniciar sesión no se abre:** el arranque automático deja solo el ícono de la menubar.
+- **Salir** desde la ventana (o con ⌘Q) hace lo mismo que «Salir» en el menú: lo que se esté grabando queda en cola.
+
+La ventana usa la paleta ZUPAL (Cal, Bruma, Piedra, Liquen, Niebla, Ceniza, Grafito) y es una sola página HTML (`src/app/ui/index.html`) dentro del WebKit del sistema.
+
+### El ícono
+
+El ícono nuevo es un anillo de una sola línea con una onda que se convierte en líneas de texto y el punto Niebla, sobre una ficha Cal. El original es `assets/icon.svg`; `AppIcon.icns`, `icon.png` e `icon-256.png` salen de él. El glifo de la menubar es `assets/tray.svg` (`tray.png`, 36 px), cargado como imagen plantilla para que macOS lo pinte según el tema.
+
 ## Pipeline
 
 ```mermaid
@@ -207,6 +222,7 @@ The shortcut starts and stops a recording from any app. The same thing is availa
 /Applications/stt-md.app/Contents/MacOS/stt-md start --video   # this meeting with screen video (--audio: without)
 /Applications/stt-md.app/Contents/MacOS/stt-md status   # JSON: recording, queue, stage
 /Applications/stt-md.app/Contents/MacOS/stt-md quit     # what was recording stays queued
+/Applications/stt-md.app/Contents/MacOS/stt-md show     # abre la ventana, o la trae al frente
 ```
 
 ### Audio + video (macOS 15+)
@@ -310,11 +326,13 @@ src/
 ├── main.rs              # event loop: menu, shortcut, control socket, recording watchdogs
 ├── app/
 │   ├── menu.rs          # the tray menu and what each click means
-│   └── icon.rs          # menubar glyph cut out of the app icon
+│   ├── icon.rs          # menubar glyph, loaded from assets/tray.png as a template image
+│   ├── window.rs        # the app window: page state, and page clicks mapped to menu actions
+│   └── ui/index.html    # the window's page (ZUPAL palette)
 ├── lib.rs               # module re-exports
 ├── pipeline.rs          # recording → note; shared by the app, --selftest and test-e2e
 ├── jobs.rs              # persistent queue, background worker, crash recovery, retention
-├── control.rs           # `stt-md toggle|start|stop|status` over a Unix socket
+├── control.rs           # `stt-md toggle|start|stop|status|show` over a Unix socket
 ├── history.rs           # notes written, for "Notas recientes"
 ├── logging.rs           # timestamped log file when there is no terminal
 ├── activity.rs          # keeps macOS from napping the app while it works
@@ -373,9 +391,11 @@ STT_MD_HOME=/tmp/stt-md-dev ./target/release/stt-md
 ## Design notes
 
 <details>
-<summary>Why no Tauri / Electron / webview</summary>
+<summary>Why no Tauri / Electron</summary>
 
-The whole app is a state machine driving a tray icon and a worker thread. There's no UI to render — the only visual is the menubar icon and a context menu. Pulling in a webview would multiply binary size by ~50× for nothing. `tao` + `tray-icon` from the Tauri team give native AppKit menus directly.
+The whole app is a state machine driving a tray icon and a worker thread. `tao` + `tray-icon` from the Tauri team give native AppKit menus directly.
+
+La ventana no cambia eso: es una página HTML que `wry` muestra en el WKWebView que ya trae macOS, sin motor web propio ni Node. Solo existe mientras está abierta, y cada clic pasa por las mismas acciones que el menú.
 </details>
 
 <details>
@@ -424,4 +444,5 @@ PRs welcome — especially for translations, alternative vault layouts, or the W
 - [whisper.cpp](https://github.com/ggerganov/whisper.cpp) — local STT
 - [Ollama](https://ollama.ai) — local LLM runtime
 - [stt-tomi / Meetily](https://github.com/Zackriya-Solutions/meeting-minutes) — the heavyweight cousin this learned from
-- [tao](https://github.com/tauri-apps/tao) + [tray-icon](https://github.com/tauri-apps/tray-icon) — native menubar without a webview
+- [tao](https://github.com/tauri-apps/tao) + [tray-icon](https://github.com/tauri-apps/tray-icon) — native menubar and window
+- [wry](https://github.com/tauri-apps/wry) — the window's page on the system WebKit

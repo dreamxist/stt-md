@@ -134,8 +134,21 @@ $('config').onclick = () => send('config');
 $('registro').onclick = () => send('log');
 $('salir').onclick = () => send('quit');
 document.addEventListener('keydown', (e) => {
-  if (e.metaKey && e.key.toLowerCase() === 'w') { e.preventDefault(); send('close'); }
+  if (!e.metaKey) return;
+  const key = e.key.toLowerCase();
+  if (key === 'w') { e.preventDefault(); send('close'); }
+  if (key === 'q') { e.preventDefault(); send('quit'); }
 });
+
+// The state arrives about once a second. A list is rebuilt only when it
+// changed, so a row is not swapped out from under a click.
+const drawn = {};
+function changed(name, value) {
+  const text = JSON.stringify(value);
+  if (drawn[name] === text) return false;
+  drawn[name] = text;
+  return true;
+}
 
 function row(text, cls) {
   const el = document.createElement('span');
@@ -162,8 +175,7 @@ window.sttRender = (s) => {
 
   $('cola').hidden = !s.processing && s.failed.length === 0;
   $('proceso').textContent = s.processing || '';
-  const fallidas = $('fallidas');
-  fallidas.replaceChildren(...s.failed.map((f, i) => {
+  if (changed('failed', s.failed)) $('fallidas').replaceChildren(...s.failed.map((f, i) => {
     const div = document.createElement('div');
     div.className = 'fallida';
     div.append(row('Sin procesar: reunión del ' + f.label, ''));
@@ -176,7 +188,9 @@ window.sttRender = (s) => {
   }));
 
   const notas = $('notas');
-  if (s.recent.length === 0) {
+  if (!changed('recent', s.recent)) {
+    // Same rows as last time.
+  } else if (s.recent.length === 0) {
     const li = document.createElement('li');
     li.className = 'vacio';
     li.textContent = 'Todavía no hay notas.';
