@@ -1208,6 +1208,8 @@ impl App {
                 println!("[stt-md] config reloaded");
                 *self.cfg.write() = Arc::new(cfg);
                 self.refresh_summary_items();
+                // The notes folder may be another one now.
+                self.reload_library();
             }
             Err(e) => {
                 eprintln!("[stt-md] config not reloaded: {e:#}");
