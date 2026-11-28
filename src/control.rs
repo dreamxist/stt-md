@@ -27,6 +27,9 @@ pub enum Command {
     /// Close the app the way the menu does: a recording in progress is
     /// finished and left in the queue for the next launch.
     Quit,
+    /// Bring up the app window. Opening the app while it already runs (from
+    /// Spotlight or Finder) sends this instead of starting a second copy.
+    Show,
 }
 
 impl Command {
@@ -53,6 +56,7 @@ impl Command {
             "toggle" => Some(Self::Toggle),
             "status" => Some(Self::Status),
             "quit" => Some(Self::Quit),
+            "show" => Some(Self::Show),
             _ => None,
         }
     }
@@ -66,6 +70,7 @@ impl Command {
             Self::Toggle => "toggle",
             Self::Status => "status",
             Self::Quit => "quit",
+            Self::Show => "show",
         }
     }
 }
@@ -170,6 +175,7 @@ mod tests {
         assert_eq!(Command::parse("toggle\n"), Some(Command::Toggle));
         assert_eq!(Command::parse("status"), Some(Command::Status));
         assert_eq!(Command::parse("quit"), Some(Command::Quit));
+        assert_eq!(Command::parse("show"), Some(Command::Show));
         assert_eq!(Command::parse("rm -rf"), None);
         assert_eq!(Command::parse("--selftest"), None);
         assert_eq!(Command::parse("start"), Some(Command::Start(None)));

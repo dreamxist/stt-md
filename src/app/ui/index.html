@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stt-md</title>
+<style>
+:root{
+  --cal:#FAFAF8; --bruma:#F1F0EC; --piedra:#E3E1DB; --liquen:#9AA39C;
+  --niebla:#7C8A8F; --ceniza:#5E6368; --grafito:#1D1F22;
+  --sans:'Inter Tight',-apple-system,BlinkMacSystemFont,system-ui,sans-serif;
+  --mono:'Geist Mono',ui-monospace,'SF Mono',Menlo,monospace;
+  --ease:cubic-bezier(.22,1,.36,1);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{background:var(--cal);color:var(--grafito);font:400 15px/1.45 var(--sans);-webkit-font-smoothing:antialiased;user-select:none;-webkit-user-select:none}
+body{padding:20px 20px 24px;display:flex;flex-direction:column;gap:16px;min-height:100vh}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+button:focus-visible{outline:2px solid var(--niebla);outline-offset:2px}
+
+header{display:flex;align-items:center;gap:10px}
+header svg{width:26px;height:26px;flex:none}
+header h1{font-weight:500;font-size:17px;letter-spacing:-.01em}
+header .ver{margin-left:auto;font:400 11px var(--mono);color:var(--niebla)}
+
+.card{background:var(--bruma);border:1px solid var(--piedra);border-radius:16px;padding:18px}
+.label{font:400 11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--ceniza);margin-bottom:10px}
+
+#estado .linea{display:flex;align-items:center;gap:8px;font-weight:500}
+#estado .punto{width:9px;height:9px;border-radius:50%;background:var(--liquen);flex:none}
+body.grabando #estado .punto{background:var(--grafito);animation:latido 1.6s var(--ease) infinite}
+@keyframes latido{0%,100%{opacity:1}50%{opacity:.25}}
+#reloj{font:300 44px/1.05 var(--mono);letter-spacing:-.02em;margin:10px 0 2px;font-variant-numeric:tabular-nums}
+#fuente{color:var(--ceniza);font-size:13px;min-height:19px}
+#accion{margin-top:16px;width:100%;padding:13px 16px;border-radius:12px;background:var(--grafito);color:var(--cal);font-weight:500;font-size:15px;transition:transform .2s var(--ease),opacity .2s}
+#accion:active{transform:scale(.985)}
+#atajo{margin-top:8px;text-align:center;font:400 11px var(--mono);color:var(--niebla);min-height:15px}
+
+.modo{display:grid;grid-template-columns:1fr 1fr;background:var(--cal);border:1px solid var(--piedra);border-radius:12px;padding:3px;margin-top:14px}
+.modo button{padding:8px 6px;border-radius:9px;font-size:13px;color:var(--ceniza)}
+.modo button[aria-pressed="true"]{background:var(--grafito);color:var(--cal)}
+.modo button:disabled{opacity:.45;cursor:default}
+
+#proceso{font-size:13px;color:var(--grafito)}
+#proceso:empty{display:none}
+#fallidas:empty{display:none}
+.fallida{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid var(--piedra);font-size:13px}
+.fallida:first-child{border-top:0}
+.chico{font-size:12px;padding:5px 10px;border-radius:8px;border:1px solid var(--line,var(--piedra));background:var(--cal)}
+
+ul{list-style:none}
+.nota{display:grid;grid-template-columns:1fr auto;gap:2px 10px;width:100%;text-align:left;padding:10px 2px;border-top:1px solid var(--piedra);transition:background .2s}
+li:first-child .nota{border-top:0}
+.nota:hover{background:rgba(29,31,34,.035)}
+.nota .titulo{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nota .min{font:400 12px var(--mono);color:var(--ceniza);align-self:center}
+.nota .cuando{grid-column:1/-1;font:400 11px var(--mono);color:var(--niebla)}
+.vacio{color:var(--ceniza);font-size:13px}
+
+#resumen p{font-size:13px}
+#gasto{color:var(--ceniza);margin-top:4px}
+.fila{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+
+footer{margin-top:auto;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+footer button{text-align:left;padding:10px 12px;border:1px solid var(--piedra);border-radius:12px;font-size:13px;background:var(--cal);transition:border-color .2s}
+footer button:hover{border-color:var(--liquen)}
+footer .salir{color:var(--ceniza)}
+</style>
+</head>
+<body>
+<header>
+  <svg viewBox="0 0 36 36" aria-hidden="true">
+    <circle cx="18" cy="18" r="15.6" fill="none" stroke="#1D1F22" stroke-width="2.2"/>
+    <g stroke="#1D1F22" stroke-width="2.4"><path d="M11.5 14.5V21.5"/><path d="M15.5 11.5V24.5"/><path d="M19.5 15H25"/><path d="M19.5 21H23.5"/></g>
+    <circle cx="30.5" cy="5.5" r="2.4" fill="#7C8A8F"/>
+  </svg>
+  <h1>stt-md</h1>
+  <span class="ver" id="ver"></span>
+</header>
+
+<section class="card" id="estado">
+  <div class="linea"><span class="punto"></span><span id="titulo">Listo para grabar</span></div>
+  <div id="reloj">00:00</div>
+  <div id="fuente"></div>
+  <div class="modo" role="group" aria-label="Qué graba">
+    <button id="modo-audio" aria-pressed="true">Solo audio</button>
+    <button id="modo-video" aria-pressed="false">Audio + pantalla</button>
+  </div>
+  <button id="accion">Empezar reunión</button>
+  <div id="atajo"></div>
+</section>
+
+<section class="card" id="cola" hidden>
+  <div class="label">En proceso</div>
+  <p id="proceso"></p>
+  <div id="fallidas"></div>
+</section>
+
+<section class="card">
+  <div class="label">Notas recientes</div>
+  <ul id="notas"><li class="vacio">Todavía no hay notas.</li></ul>
+</section>
+
+<section class="card" id="resumen">
+  <div class="label">Resumen</div>
+  <p id="modelo"></p>
+  <p id="gasto"></p>
+  <div class="fila">
+    <button class="chico" id="key">Configurar API key de Gemini…</button>
+    <button class="chico" id="remove-key" hidden>Quitar key</button>
+  </div>
+</section>
+
+<footer>
+  <button id="carpeta">Carpeta de notas</button>
+  <button id="grabaciones">Grabaciones</button>
+  <button id="config">Configuración</button>
+  <button id="registro">Registro</button>
+  <button id="salir" class="salir">Salir de stt-md</button>
+</footer>
+
+<script>
+const send = (message) => window.ipc.postMessage(message);
+const $ = (id) => document.getElementById(id);
+
+$('accion').onclick = () => send('toggle');
+$('modo-audio').onclick = () => send('mode:audio');
+$('modo-video').onclick = () => send('mode:audio_video');
+$('key').onclick = () => send('key');
+$('remove-key').onclick = () => send('remove_key');
+$('carpeta').onclick = () => send('notes_folder');
+$('grabaciones').onclick = () => send('recordings');
+$('config').onclick = () => send('config');
+$('registro').onclick = () => send('log');
+$('salir').onclick = () => send('quit');
+document.addEventListener('keydown', (e) => {
+  if (e.metaKey && e.key.toLowerCase() === 'w') { e.preventDefault(); send('close'); }
+});
+
+function row(text, cls) {
+  const el = document.createElement('span');
+  el.className = cls;
+  el.textContent = text;
+  return el;
+}
+
+window.sttRender = (s) => {
+  document.body.classList.toggle('grabando', s.recording);
+  $('ver').textContent = 'v' + s.version;
+  $('titulo').textContent = s.recording ? 'Grabando' : (s.processing ? 'Procesando' : 'Listo para grabar');
+  $('reloj').textContent = s.timer;
+  $('fuente').textContent = s.recording ? s.source : '';
+  $('accion').textContent = s.recording ? 'Detener reunión' : 'Empezar reunión';
+  $('atajo').textContent = s.hotkey ? 'Atajo ' + s.hotkey : '';
+
+  const video = s.mode === 'audio_video';
+  $('modo-audio').setAttribute('aria-pressed', String(!video));
+  $('modo-video').setAttribute('aria-pressed', String(video));
+  $('modo-audio').disabled = s.recording;
+  $('modo-video').disabled = s.recording || !s.video_supported;
+  $('modo-video').title = s.video_supported ? '' : 'Requiere macOS 15';
+
+  $('cola').hidden = !s.processing && s.failed.length === 0;
+  $('proceso').textContent = s.processing || '';
+  const fallidas = $('fallidas');
+  fallidas.replaceChildren(...s.failed.map((f, i) => {
+    const div = document.createElement('div');
+    div.className = 'fallida';
+    div.append(row('Sin procesar: reunión del ' + f.label, ''));
+    const b = document.createElement('button');
+    b.className = 'chico';
+    b.textContent = 'Reintentar';
+    b.onclick = () => send('retry:' + i);
+    div.append(b);
+    return div;
+  }));
+
+  const notas = $('notas');
+  if (s.recent.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'vacio';
+    li.textContent = 'Todavía no hay notas.';
+    notas.replaceChildren(li);
+  } else {
+    notas.replaceChildren(...s.recent.map((n, i) => {
+      const li = document.createElement('li');
+      const b = document.createElement('button');
+      b.className = 'nota';
+      b.title = 'Abrir la nota';
+      b.append(row(n.title, 'titulo'), row(n.minutes + ' min', 'min'), row(n.when, 'cuando'));
+      b.onclick = () => send('note:' + i);
+      li.append(b);
+      return li;
+    }));
+  }
+
+  $('modelo').textContent = s.summary;
+  $('gasto').textContent = s.spend;
+  $('key').textContent = s.has_key ? 'Cambiar API key de Gemini…' : 'Configurar API key de Gemini…';
+  $('remove-key').hidden = !s.has_key;
+  $('grabaciones').textContent = 'Grabaciones · ' + s.recordings;
+};
+
+send('ready');
+</script>
+</body>
+</html>

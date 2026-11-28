@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Menubar glyph: the app icon without its tile, drawn for 18 pt. Black on transparent; macOS tints it. -->
+<svg width="36" height="36" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg">
+  <circle cx="18" cy="18" r="15.6" fill="none" stroke="#000" stroke-width="2.4"/>
+  <g stroke="#000" stroke-width="2.6" fill="none">
+    <path d="M 11.5 14.5 V 21.5"/>
+    <path d="M 15.5 11.5 V 24.5"/>
+    <path d="M 19.5 15 H 25"/>
+    <path d="M 19.5 21 H 23.5"/>
+  </g>
+</svg>
