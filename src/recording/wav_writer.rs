@@ -4,6 +4,7 @@ use hound::{SampleFormat, WavSpec, WavWriter};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -23,6 +24,21 @@ const FLUSH_SECS: usize = 5;
 /// silence means both sides went quiet.
 pub type LastVoice = Arc<Mutex<Instant>>;
 
+/// How loud the track is right now: the RMS of its latest chunk, as `f32`
+/// bits. Only read to draw a meter, so the latest value is all that matters.
+#[derive(Clone, Default)]
+pub struct Level(Arc<AtomicU32>);
+
+impl Level {
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    fn set(&self, rms: f32) {
+        self.0.store(rms.to_bits(), Ordering::Relaxed);
+    }
+}
+
 pub struct WavSink {
     pub path: PathBuf,
     pub handle: JoinHandle<Result<()>>,
@@ -35,6 +51,18 @@ impl WavSink {
         channels: u16,
         path: PathBuf,
         last_voice: LastVoice,
+    ) -> Result<Self> {
+        Self::spawn_metered(rx, sample_rate, channels, path, last_voice, Level::default())
+    }
+
+    /// Like [`Self::spawn`], also publishing how loud the track is.
+    pub fn spawn_metered(
+        rx: Receiver<Vec<f32>>,
+        sample_rate: u32,
+        channels: u16,
+        path: PathBuf,
+        last_voice: LastVoice,
+        level: Level,
     ) -> Result<Self> {
         let path_clone = path.clone();
 
@@ -61,6 +89,7 @@ impl WavSink {
                     let rms = (samples.iter().map(|s| s * s).sum::<f32>()
                         / samples.len() as f32)
                         .sqrt();
+                    level.set(rms);
                     if rms > VOICE_RMS {
                         *last_voice.lock() = Instant::now();
                     }

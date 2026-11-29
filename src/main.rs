@@ -6,6 +6,7 @@ use stt_md::{
 mod app {
     pub mod icon;
     pub mod menu;
+    pub mod window;
 }
 
 use std::path::Path;
@@ -19,14 +20,16 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use parking_lot::{Mutex, RwLock};
-use tao::event::Event;
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS};
+use tao::window::{Theme, WindowId};
 use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::TrayIcon;
 
 use app::icon;
 use app::menu::{pretty_hotkey, Action, AppMenu, RECENT_NOTES};
+use app::window::{AppWindow, Library, PageFailed, PageState, Pill, UiCommand};
 use app_state::AppState;
 use config::{Config, OutputMode};
 use jobs::{Job, JobEvent, JobStatus, SharedConfig};
@@ -45,6 +48,10 @@ const REDRAW: Duration = Duration::from_millis(900);
 /// only there for the clock in the menubar and the periodic checks.
 const TICK_BUSY: Duration = Duration::from_millis(500);
 const TICK_IDLE: Duration = Duration::from_secs(2);
+/// While a level meter is on screen.
+const TICK_METER: Duration = Duration::from_millis(100);
+/// How long a new window is given to become key before its frame is logged.
+const KEY_WAIT: Duration = Duration::from_secs(2);
 const CONFIG_CHECK: Duration = Duration::from_secs(2);
 const SPEND_REFRESH: Duration = Duration::from_secs(60);
 
@@ -54,6 +61,7 @@ stt-md toggle          empieza o detiene la grabación en la app abierta
 stt-md start | stop    lo mismo, sin alternar
 stt-md status          estado de la app abierta, en JSON
 stt-md quit            cierra la app abierta; lo que esté grabando queda en cola
+stt-md show            abre la ventana de la app abierta, o la trae al frente
 stt-md start --video   empieza grabando audio + pantalla (--audio: solo audio)
 stt-md --selftest [s] [--video]
                        graba s segundos (20) y procesa, sin menubar";
@@ -259,6 +267,16 @@ fn dir_size(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// What a recording is capturing, as the menu and the window word it.
+fn source_label(used_system: bool, video: bool) -> &'static str {
+    match (used_system, video) {
+        (true, true) => "mic + sistema + pantalla",
+        (true, false) => "mic + sistema",
+        (false, true) => "solo mic + pantalla",
+        (false, false) => "solo mic",
+    }
+}
+
 fn mmss(secs: u64) -> String {
     if secs >= 3600 {
         format!("{}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
@@ -311,6 +329,7 @@ struct App {
     current_event: calendar_reminder::CurrentEvent,
     /// What the next recording captures, as picked in the menu.
     capture_mode: CaptureMode,
+    video_supported: bool,
 
     queue_dir: std::path::PathBuf,
     job_tx: Sender<Job>,
@@ -331,6 +350,38 @@ struct App {
     key_tx: Sender<()>,
     key_rx: Receiver<()>,
 
+    /// The app window, while it is open.
+    window: Option<AppWindow>,
+    /// The floating pill, while it is up; see `Config::recording_pill`.
+    pill: Option<Pill>,
+    ui_tx: Sender<String>,
+    ui_rx: Receiver<String>,
+    /// Wakes the loop from the page's message handler.
+    proxy: EventLoopProxy<()>,
+    /// Asked for from places that have no window target, or (closing) from
+    /// inside the webview's own handler; `tick` acts on them.
+    open_window: bool,
+    close_window: bool,
+    /// The notes and recordings the page was last given, so `note:<i>` and
+    /// `recording:<i>` find their paths.
+    library: Library,
+    /// The lists are read on another thread: every note in the folder is a
+    /// lot of files to open from the loop the menubar depends on.
+    library_tx: Sender<(u64, Library)>,
+    library_rx: Receiver<(u64, Library)>,
+    /// Number of the latest read asked for; an older one arriving late is dropped.
+    library_seq: u64,
+    /// Set while a new window has not been seen to be key yet.
+    window_shown_at: Option<Instant>,
+    /// What the Resumen and Ajustes items say, kept for the window: reading
+    /// the Keychain or sizing a folder on every redraw would be wasteful.
+    summary_text: String,
+    spend_text: String,
+    has_key: bool,
+    recordings_text: String,
+    /// Set by the first `quit`, which the loop's last event would repeat.
+    has_quit: bool,
+
     last_redraw: Instant,
     last_config_check: Instant,
     last_spend_refresh: Instant,
@@ -346,7 +397,11 @@ fn run() -> anyhow::Result<()> {
     cfg.validate()?;
     // Held for the life of the process: the event loop below never returns.
     let Some(_instance_lock) = claim_single_instance()? else {
-        println!("[stt-md] already running, exiting");
+        // Opening the app while it runs is a request to see it.
+        match control::send(&paths::socket_path(), control::Command::Show) {
+            Ok(reply) => println!("[stt-md] already running ({reply}), exiting"),
+            Err(e) => println!("[stt-md] already running, exiting (window not shown: {e:#})"),
+        }
         return Ok(());
     };
 
@@ -355,8 +410,11 @@ fn run() -> anyhow::Result<()> {
     // instead of waiting for its timer: an idle menubar app is napped by
     // macOS, and a napped timer made a `start` take ten seconds to be heard.
     let proxy = event_loop.create_proxy();
-    let wake = move || {
-        let _ = proxy.send_event(());
+    let wake = {
+        let proxy = proxy.clone();
+        move || {
+            let _ = proxy.send_event(());
+        }
     };
     // Accessory = sin ícono en el Dock ni en Cmd-Tab; solo vive en la menubar.
     // tao fuerza Regular por defecto, pisando el LSUIElement del Info.plist.
@@ -427,6 +485,8 @@ fn run() -> anyhow::Result<()> {
     // The key dialog blocks while open, so it runs off the main thread and
     // reports back here; menu items can only be touched from the event loop.
     let (key_tx, key_rx) = unbounded::<()>();
+    let (ui_tx, ui_rx) = unbounded::<String>();
+    let (library_tx, library_rx) = unbounded::<(u64, Library)>();
 
     let mut app = App {
         cfg,
@@ -438,6 +498,7 @@ fn run() -> anyhow::Result<()> {
         recording: None,
         current_event,
         capture_mode,
+        video_supported,
         queue_dir,
         job_tx,
         job_events,
@@ -452,6 +513,23 @@ fn run() -> anyhow::Result<()> {
         keep_awake: None,
         key_tx,
         key_rx,
+        window: None,
+        pill: None,
+        library: Library::default(),
+        library_tx,
+        library_rx,
+        library_seq: 0,
+        window_shown_at: None,
+        ui_tx,
+        ui_rx,
+        proxy,
+        open_window: false,
+        close_window: false,
+        summary_text: String::new(),
+        spend_text: String::new(),
+        has_key: false,
+        recordings_text: String::new(),
+        has_quit: false,
         last_redraw: Instant::now() - REDRAW,
         last_config_check: Instant::now(),
         last_spend_refresh: Instant::now(),
@@ -461,16 +539,52 @@ fn run() -> anyhow::Result<()> {
     app.refresh_recordings_item();
     app.resume_queue();
 
-    event_loop.run(move |event, _, control_flow| {
-        // Once per turn of the loop, after whatever woke it was delivered.
-        if !matches!(event, Event::MainEventsCleared) {
-            return;
+    event_loop.run(move |event, target, control_flow| {
+        match event {
+            // Once per turn of the loop, after whatever woke it was delivered.
+            Event::MainEventsCleared => {}
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                app.close_requested(window_id);
+                return;
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::ThemeChanged(theme),
+                ..
+            } => {
+                app.theme_changed(window_id, theme);
+                return;
+            }
+            // The app was opened again while running: Spotlight, Finder or a
+            // click on its Dock icon. macOS hands that to the running copy
+            // instead of starting a second one.
+            Event::Reopen { .. } => {
+                app.open_window = true;
+                return;
+            }
+            // Quit from the Dock ends the loop without passing through
+            // `tick`; a recording in progress still has to be put away.
+            Event::LoopDestroyed => {
+                app.quit();
+                return;
+            }
+            _ => return,
         }
-        if app.tick() {
+        if app.tick(target) {
             *control_flow = ControlFlow::Exit;
             return;
         }
-        let sleep = if app.is_busy() { TICK_BUSY } else { TICK_IDLE };
+        let sleep = if app.has_meter() {
+            TICK_METER
+        } else if app.is_busy() {
+            TICK_BUSY
+        } else {
+            TICK_IDLE
+        };
         *control_flow = ControlFlow::WaitUntil(Instant::now() + sleep);
     });
 }
@@ -511,7 +625,7 @@ impl App {
     }
 
     /// One pass of the event loop. Returns `true` to quit.
-    fn tick(&mut self) -> bool {
+    fn tick(&mut self, target: &EventLoopWindowTarget<()>) -> bool {
         // First, so a quit from the menu or the socket sees a job the worker
         // has just finished as finished.
         while let Ok(event) = self.job_events.try_recv() {
@@ -541,6 +655,30 @@ impl App {
         while self.key_rx.try_recv().is_ok() {
             self.refresh_summary_items();
         }
+        while let Ok(message) = self.ui_rx.try_recv() {
+            if let Some(command) = UiCommand::parse(&message)
+                && self.handle_ui(command)
+            {
+                return true;
+            }
+        }
+        while let Ok((seq, library)) = self.library_rx.try_recv() {
+            if seq == self.library_seq {
+                self.library = library;
+                if let Some(window) = &self.window {
+                    window.library(&self.library);
+                }
+            }
+        }
+        if std::mem::take(&mut self.close_window) {
+            self.hide_window(target);
+        }
+        if std::mem::take(&mut self.open_window) {
+            self.show_window(target);
+        }
+        self.log_window_once_key();
+        self.sync_pill(target);
+        self.push_level();
 
         self.watch_recording();
 
@@ -564,6 +702,50 @@ impl App {
         false
     }
 
+    /// Recording with the window or the pill showing the microphone level.
+    fn has_meter(&self) -> bool {
+        self.recording.is_some() && (self.window.is_some() || self.pill.is_some())
+    }
+
+    fn push_level(&self) {
+        let Some(active) = self.recording.as_ref() else {
+            return;
+        };
+        let level = active.session.mic_level();
+        if let Some(window) = &self.window {
+            window.level(level);
+        }
+        if let Some(pill) = &self.pill {
+            pill.level(level);
+        }
+    }
+
+    /// The pill is up while recording with the window closed, when the
+    /// config asks for it.
+    fn sync_pill(&mut self, target: &EventLoopWindowTarget<()>) {
+        let wanted =
+            self.recording.is_some() && self.window.is_none() && self.config().recording_pill;
+        if !wanted {
+            self.pill = None;
+            return;
+        }
+        if self.pill.is_some() {
+            return;
+        }
+        let (tx, proxy) = (self.ui_tx.clone(), self.proxy.clone());
+        let opened = Pill::open(target, move |message| {
+            let _ = tx.send(message);
+            let _ = proxy.send_event(());
+        });
+        match opened {
+            Ok(pill) => {
+                pill.push(&self.page_state());
+                self.pill = Some(pill);
+            }
+            Err(e) => eprintln!("[stt-md] could not open the recording pill: {e:#}"),
+        }
+    }
+
     /// Recording, or with meetings still to turn into notes.
     fn is_busy(&self) -> bool {
         self.recording.is_some() || self.queued > 0
@@ -573,9 +755,13 @@ impl App {
     fn handle(&mut self, action: Action) -> bool {
         let cfg = self.config();
         match action {
+            Action::ShowWindow => self.open_window = true,
             Action::Toggle => self.toggle(),
             Action::SetCaptureMode(mode) => self.set_capture_mode(mode),
             Action::OpenNote(path) => open_note(&path, &cfg),
+            Action::Reveal(path) => {
+                let _ = Command::new("open").arg("-R").arg(path).status();
+            }
             Action::Retry(job) => self.retry(job),
             Action::ShowNotesFolder => open(cfg.notes_root()),
             Action::EditConfig => {
@@ -609,6 +795,114 @@ impl App {
         false
     }
 
+    /// A click in the window. Returns `true` when it is to quit.
+    fn handle_ui(&mut self, command: UiCommand) -> bool {
+        match command {
+            UiCommand::Ready => {
+                if let Some(window) = &self.window {
+                    window.library(&self.library);
+                }
+            }
+            UiCommand::Close => self.close_window = true,
+            // The window and the pill are never up together.
+            UiCommand::Drag => {
+                match (&self.window, &self.pill) {
+                    (Some(window), _) => window.drag(),
+                    (None, Some(pill)) => pill.drag(),
+                    (None, None) => {}
+                }
+                return false;
+            }
+            command => {
+                if let Some(action) = command.action(&self.library.notes, &self.failed, &self.library.recordings)
+                    && self.handle(action)
+                {
+                    return true;
+                }
+            }
+        }
+        // The page shows what its click did without waiting for the timer.
+        self.redraw();
+        false
+    }
+
+    /// Opens the window, or brings the open one to the front.
+    fn show_window(&mut self, target: &EventLoopWindowTarget<()>) {
+        // Regular first: a window made by an accessory app opens behind
+        // whatever is in front and has no Dock icon or Cmd-Tab entry to find
+        // it by.
+        target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
+        let opening = self.window.is_none();
+        if opening {
+            let (tx, proxy) = (self.ui_tx.clone(), self.proxy.clone());
+            let opened = AppWindow::open(target, move |message| {
+                let _ = tx.send(message);
+                let _ = proxy.send_event(());
+            });
+            match opened {
+                Ok(window) => self.window = Some(window),
+                Err(e) => {
+                    eprintln!("[stt-md] could not open the window: {e:#}");
+                    target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
+                    return;
+                }
+            }
+        }
+        if let Some(window) = &self.window {
+            window.present();
+            if opening {
+                // Logged from `tick` once the window is key: macOS makes the
+                // app active, and with it the window key, a moment after it
+                // is asked.
+                self.window_shown_at = Some(Instant::now());
+                // Files written by other programs since the last read.
+                self.reload_library();
+            }
+        }
+        self.redraw();
+    }
+
+    fn log_window_once_key(&mut self) {
+        let (Some(shown_at), Some(window)) = (self.window_shown_at, &self.window) else {
+            self.window_shown_at = None;
+            return;
+        };
+        if window.is_key() || shown_at.elapsed() >= KEY_WAIT {
+            println!("[stt-md] window opened: {}", window.frame_line());
+            self.window_shown_at = None;
+        } else {
+            // Asked again: the first request is dropped when it arrives
+            // before the app is active.
+            window.make_key();
+        }
+    }
+
+    /// Closes the window; the app goes back to living in the menubar only.
+    fn hide_window(&mut self, target: &EventLoopWindowTarget<()>) {
+        if let Some(window) = self.window.take() {
+            window.save_size();
+            target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
+        }
+    }
+
+    fn close_requested(&mut self, id: WindowId) {
+        if self.window.as_ref().is_some_and(|w| w.id() == id) {
+            self.close_window = true;
+        }
+        if self.pill.as_ref().is_some_and(|p| p.id() == id) {
+            self.pill = None;
+        }
+    }
+
+    fn theme_changed(&self, id: WindowId, theme: Theme) {
+        if let Some(window) = self.window.as_ref().filter(|w| w.id() == id) {
+            window.set_theme(theme);
+        }
+        if let Some(pill) = self.pill.as_ref().filter(|p| p.id() == id) {
+            pill.set_theme(theme);
+        }
+    }
+
     fn handle_command(&mut self, command: control::Command) -> String {
         use control::Command::*;
         let recording = self.recording.is_some();
@@ -631,6 +925,10 @@ impl App {
                 }
             }
             Status => self.status_json(),
+            Show => {
+                self.open_window = true;
+                "abriendo ventana".to_string()
+            }
             // Handled by the caller: it has to stop the event loop.
             Quit => String::new(),
         }
@@ -798,6 +1096,8 @@ impl App {
         if let Some(days) = self.config().keep_recordings_days {
             jobs::sweep_old_recordings(&paths::recordings_dir(), &self.queue_dir, days, SystemTime::now());
             self.refresh_recordings_item();
+            // The rows say whether their recording is still there.
+            self.refresh_recent();
         }
     }
 
@@ -925,6 +1225,8 @@ impl App {
                 println!("[stt-md] config reloaded");
                 *self.cfg.write() = Arc::new(cfg);
                 self.refresh_summary_items();
+                // The notes folder may be another one now.
+                self.reload_library();
             }
             Err(e) => {
                 eprintln!("[stt-md] config not reloaded: {e:#}");
@@ -934,6 +1236,9 @@ impl App {
     }
 
     fn quit(&mut self) {
+        if std::mem::replace(&mut self.has_quit, true) {
+            return;
+        }
         // A recording in progress is closed and left in the queue: the next
         // launch turns it into its note.
         if let Some(active) = self.recording.take() {
@@ -967,6 +1272,10 @@ impl App {
             );
         }
         let _ = std::fs::remove_file(paths::socket_path());
+        if let Some(window) = self.window.take() {
+            window.save_size();
+        }
+        self.pill.take();
         self.tray.take();
         logging::drain();
     }
@@ -996,12 +1305,7 @@ impl App {
             Some(active) => {
                 let timer = mmss(active.session.started_at.elapsed().as_secs());
                 self.menu.toggle.set_text(format!("Detener — {timer}"));
-                let source = match (active.used_system, active.video) {
-                    (true, true) => "mic + sistema + pantalla",
-                    (true, false) => "mic + sistema",
-                    (false, true) => "solo mic + pantalla",
-                    (false, false) => "solo mic",
-                };
+                let source = source_label(active.used_system, active.video);
                 let mut status = format!("● Grabando {timer} ({source})");
                 if let Some(p) = &processing {
                     status.push_str(&format!(" · {}", p.to_lowercase()));
@@ -1038,18 +1342,56 @@ impl App {
             }
             let _ = tray.set_tooltip(Some(status));
         }
+        if self.window.is_some() || self.pill.is_some() {
+            let state = self.page_state();
+            if let Some(window) = &self.window {
+                window.push(&state);
+            }
+            if let Some(pill) = &self.pill {
+                pill.push(&state);
+            }
+        }
     }
 
-    fn refresh_summary_items(&self) {
+    /// What the window shows: the same facts as the menu.
+    fn page_state(&self) -> PageState {
+        let active = self.recording.as_ref();
+        let cfg = self.config();
+        PageState {
+            version: env!("CARGO_PKG_VERSION"),
+            recording: active.is_some(),
+            timer: mmss(active.map_or(0, |a| a.session.started_at.elapsed().as_secs())),
+            source: active
+                .map(|a| source_label(a.used_system, a.video).to_string())
+                .unwrap_or_default(),
+            hotkey: self.hotkey_label.clone(),
+            mode: self.capture_mode.word(),
+            video_supported: self.video_supported,
+            processing: self.processing_line(),
+            failed: self.failed.iter().map(PageFailed::from).collect(),
+            summary: self.summary_text.clone(),
+            spend: self.spend_text.clone(),
+            has_key: self.has_key,
+            recordings: self.recordings_text.clone(),
+            level: active.map_or(0.0, |a| a.session.mic_level()),
+            pill: cfg.recording_pill,
+            keep_days: cfg.keep_recordings_days,
+            notes_dir: cfg.notes_root().display().to_string(),
+        }
+    }
+
+    fn refresh_summary_items(&mut self) {
         let cfg = self.config();
         let has_key = api_key::gemini_key().is_some();
         let chain = cfg.summary_models();
         let uses_gemini = chain.first().is_some_and(|m| m.starts_with("gemini-"));
-        self.menu.summarizer.set_text(match (uses_gemini, has_key) {
+        self.summary_text = match (uses_gemini, has_key) {
             (true, true) => format!("Resumen: {} (respaldo local)", chain[0]),
             (true, false) => format!("Resumen: local, falta la API key de {}", chain[0]),
             (false, _) => format!("Resumen: local ({})", cfg.ollama_model),
-        });
+        };
+        self.has_key = has_key;
+        self.menu.summarizer.set_text(&self.summary_text);
         self.menu.key.set_text(if has_key {
             "Cambiar API key de Gemini…"
         } else {
@@ -1059,20 +1401,35 @@ impl App {
         self.refresh_spend_item();
     }
 
-    fn refresh_spend_item(&self) {
+    fn refresh_spend_item(&mut self) {
         let today = Local::now().date_naive();
         let t = usage::month_total(today);
-        self.menu.spend.set_text(format!(
+        self.spend_text = format!(
             "Gasto Gemini {}: US${} · {} resumen{}",
             usage::month_short_es(today),
             format!("{:.2}", t.cost_usd).replace('.', ","),
             t.calls,
             if t.calls == 1 { "" } else { "es" }
-        ));
+        );
+        self.menu.spend.set_text(&self.spend_text);
     }
 
     fn refresh_recent(&mut self) {
         self.menu.set_recent(&history::recent(RECENT_NOTES));
+        self.reload_library();
+    }
+
+    /// Reads the window's lists again, off the loop; `tick` picks them up.
+    fn reload_library(&mut self) {
+        self.library_seq += 1;
+        let (seq, tx, proxy, cfg) =
+            (self.library_seq, self.library_tx.clone(), self.proxy.clone(), self.config());
+        std::thread::spawn(move || {
+            let library =
+                Library::load(&paths::history_file(), cfg.notes_root(), &paths::recordings_dir());
+            let _ = tx.send((seq, library));
+            let _ = proxy.send_event(());
+        });
     }
 
     fn refresh_failed(&mut self) {
@@ -1083,12 +1440,13 @@ impl App {
         }
     }
 
-    fn refresh_recordings_item(&self) {
+    fn refresh_recordings_item(&mut self) {
         let gb = dir_size(&paths::recordings_dir()) as f64 / 1e9;
-        self.menu.recordings.set_text(format!(
-            "Mostrar grabaciones ({} GB)",
-            format!("{gb:.1}").replace('.', ",")
-        ));
+        self.recordings_text = format!("{} GB", format!("{gb:.1}").replace('.', ","));
+        self.menu
+            .recordings
+            .set_text(format!("Mostrar grabaciones ({})", self.recordings_text));
+        self.reload_library();
     }
 }
 

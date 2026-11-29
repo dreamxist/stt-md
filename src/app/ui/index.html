@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>stt-md</title>
+<style>
+/*fonts*/
+:root{
+  --cal:#FAFAF8; --bruma:#F1F0EC; --piedra:#E3E1DB; --liquen:#9AA39C;
+  --niebla:#7C8A8F; --ceniza:#5E6368; --grafito:#1D1F22;
+  /* The pages only use these roles, so the dark theme is the same palette
+     turned over rather than a second one. */
+  color-scheme:light dark;
+  --fondo:var(--cal); --lateral:var(--bruma); --realce:var(--piedra); --linea:var(--piedra);
+  --texto:var(--grafito); --texto2:var(--ceniza); --texto3:var(--niebla);
+  --tenue:var(--liquen); --punto:var(--niebla);
+  --sans:'Inter Tight',-apple-system,BlinkMacSystemFont,system-ui,sans-serif;
+  --mono:'Geist Mono',ui-monospace,'SF Mono',Menlo,monospace;
+  --ease:cubic-bezier(.22,1,.36,1);
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --fondo:var(--grafito); --lateral:#232629; --realce:#2A2D31; --linea:#383C41;
+    --texto:var(--cal); --texto2:var(--piedra); --texto3:var(--liquen);
+    --tenue:var(--ceniza);
+  }
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:var(--fondo);color:var(--texto);font:400 13px/1.45 var(--sans);-webkit-font-smoothing:antialiased;user-select:none;-webkit-user-select:none;cursor:default}
+body{display:flex}
+button{font:inherit;color:inherit;background:none;border:0;cursor:default}
+button:focus-visible,input:focus-visible{outline:2px solid var(--punto);outline-offset:1px}
+[hidden]{display:none!important}
+
+/* Sidebar. Its top strip stands in for the title bar: the traffic lights sit on it. */
+nav{width:204px;flex:none;background:var(--lateral);border-right:1px solid var(--linea);display:flex;flex-direction:column;padding:0 10px 12px}
+nav .barra{height:52px;flex:none}
+nav .marca{display:flex;align-items:center;gap:8px;padding:0 8px 14px}
+nav .marca svg{width:20px;height:20px;flex:none}
+nav .marca b{font-weight:500;font-size:14px;letter-spacing:-.01em}
+nav .tab{display:flex;align-items:center;gap:9px;width:100%;height:30px;padding:0 8px;border-radius:7px;text-align:left;color:var(--texto2);transition:background .12s var(--ease),color .12s var(--ease)}
+nav .tab svg{width:15px;height:15px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+nav .tab:hover{background:var(--realce);color:var(--texto)}
+nav .tab[aria-selected=true]{background:var(--realce);color:var(--texto);font-weight:500}
+nav .tab .cuenta{margin-left:auto;font:400 11px var(--mono);color:var(--texto3)}
+nav .pie{margin-top:auto;display:flex;align-items:center;gap:7px;padding:0 8px;font:400 11px var(--mono);color:var(--texto3)}
+nav .pie .punto{width:7px;height:7px;border-radius:50%;background:var(--tenue)}
+.grabando nav .pie .punto{background:var(--texto);animation:pulso 1.4s ease-in-out infinite}
+nav .pie .ver{margin-left:auto}
+@keyframes pulso{50%{opacity:.25}}
+
+main{flex:1;min-width:0;display:flex;flex-direction:column}
+main > section{flex:1;min-height:0;display:flex;flex-direction:column}
+.cabecera{height:52px;flex:none;display:flex;align-items:center;padding:0 24px;border-bottom:1px solid var(--linea)}
+.cabecera h2{font-weight:500;font-size:14px;letter-spacing:-.01em}
+.cuerpo{flex:1;min-height:0;overflow-y:auto;padding:20px 24px 24px}
+.mono{font-family:var(--mono)}
+.tenue{color:var(--texto2)}
+
+.boton{height:28px;padding:0 12px;border-radius:7px;border:1px solid var(--linea);background:var(--fondo);font-size:12px;white-space:nowrap;transition:background .12s var(--ease),border-color .12s var(--ease)}
+.boton:hover{background:var(--lateral);border-color:var(--tenue)}
+.boton:active{background:var(--realce)}
+.boton:disabled{color:var(--tenue);background:var(--fondo);border-color:var(--linea)}
+
+/* Inicio */
+#inicio .centro{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px}
+#inicio h3{font-weight:500;font-size:13px;color:var(--texto2)}
+#reloj{font:400 54px/1 var(--mono);letter-spacing:-.03em;font-variant-numeric:tabular-nums;color:var(--tenue);transition:color .2s var(--ease)}
+.grabando #reloj{color:var(--texto)}
+#onda{display:flex;align-items:center;gap:3px;height:36px}
+#onda i{width:3px;height:3px;border-radius:2px;background:var(--realce);transition:height .1s linear,background .2s}
+.grabando #onda i{background:var(--punto)}
+#accion{display:flex;align-items:center;gap:10px;height:44px;padding:0 22px 0 18px;border-radius:22px;background:var(--texto);color:var(--fondo);font-weight:500;font-size:14px;transition:transform .12s var(--ease),opacity .12s}
+#accion:hover{opacity:.88}
+#accion:active{transform:scale(.97)}
+#accion .forma{width:12px;height:12px;border-radius:50%;background:var(--fondo);transition:border-radius .2s var(--ease)}
+.grabando #accion .forma{border-radius:3px}
+.chips{display:flex;padding:3px;gap:2px;border-radius:9px;background:var(--lateral);border:1px solid var(--linea)}
+.chips button{height:26px;padding:0 12px;border-radius:6px;font-size:12px;color:var(--texto2);transition:background .12s var(--ease),color .12s}
+.chips button:hover:not(:disabled){color:var(--texto)}
+.chips button[aria-pressed=true]{background:var(--fondo);color:var(--texto);font-weight:500;box-shadow:0 0 0 1px var(--linea)}
+.chips button:disabled{color:var(--tenue)}
+.atajo{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--texto2)}
+kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px;height:22px;padding:0 6px;border-radius:5px;border:1px solid var(--linea);border-bottom-width:2px;background:var(--fondo);font:400 11px var(--mono);color:var(--texto)}
+#fuente{font:400 11px var(--mono);color:var(--texto3);min-height:16px}
+#aviso{flex:none;display:flex;align-items:center;gap:8px;padding:10px 24px;border-top:1px solid var(--linea);font-size:12px;color:var(--texto2)}
+#aviso .punto{width:6px;height:6px;border-radius:50%;background:var(--punto);animation:pulso 1.4s ease-in-out infinite}
+
+/* Notas */
+#notas .partes{flex:1;min-height:0;display:flex}
+#notas .lista{width:292px;flex:none;border-right:1px solid var(--linea);display:flex;flex-direction:column}
+#notas .busca{padding:10px 12px;border-bottom:1px solid var(--linea)}
+#buscar{width:100%;height:28px;padding:0 10px;border-radius:7px;border:1px solid var(--linea);background:var(--lateral);font:inherit;color:var(--texto);user-select:text;-webkit-user-select:text}
+#buscar::placeholder{color:var(--texto3)}
+#filas{flex:1;overflow-y:auto;list-style:none;padding:6px}
+#filas button{display:block;width:100%;text-align:left;padding:9px 10px;border-radius:8px;transition:background .12s var(--ease)}
+#filas button:hover{background:var(--lateral)}
+#filas button[aria-selected=true]{background:var(--realce)}
+#filas .t{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#filas .m{font:400 11px var(--mono);color:var(--texto3);margin:2px 0}
+#filas .s{font-size:12px;color:var(--texto2);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+#filas li + li{margin-top:1px}
+.vacio{padding:24px;color:var(--texto3);text-align:center}
+#detalle{flex:1;min-width:0;overflow-y:auto;padding:22px 24px}
+#detalle h3{font-weight:500;font-size:18px;letter-spacing:-.015em;line-height:1.25}
+#detalle .m{font:400 11px var(--mono);color:var(--texto3);margin:6px 0 14px}
+#detalle .acciones{display:flex;gap:6px;flex-wrap:wrap;padding-bottom:16px;border-bottom:1px solid var(--linea);margin-bottom:16px}
+#detalle .texto{user-select:text;-webkit-user-select:text;cursor:text;color:var(--texto);line-height:1.55}
+#detalle .texto p{margin-bottom:8px}
+#detalle .texto ul{margin:0 0 8px 18px}
+#detalle .texto h4{font-weight:500;margin:12px 0 4px}
+
+/* Grouped rows: Grabaciones, Resumen y gasto, Configuración */
+.grupo{max-width:640px;margin-bottom:22px}
+.grupo > h4{font:400 11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--texto3);margin:0 0 6px 2px}
+.grupo .filas{border:1px solid var(--linea);border-radius:10px;overflow:hidden}
+.fila{display:flex;align-items:center;gap:14px;min-height:46px;padding:8px 12px 8px 14px;transition:background .12s var(--ease)}
+.fila + .fila{border-top:1px solid var(--linea)}
+.fila:hover{background:var(--lateral)}
+.fila .que{flex:1;min-width:0}
+.fila .que b{display:block;font-weight:500}
+.fila .que span{display:block;font-size:12px;color:var(--texto2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fila .valor{font:400 12px var(--mono);color:var(--texto2)}
+.fila .peligro{color:var(--texto2)}
+</style>
+</head>
+<body>
+<nav>
+  <div class="barra arrastre"></div>
+  <div class="marca arrastre">
+    <svg viewBox="0 0 36 36" aria-hidden="true">
+    <circle cx="18" cy="18" r="15.6" fill="none" stroke="currentColor" stroke-width="2.2"/>
+    <g stroke="currentColor" stroke-width="2.4"><path d="M11.5 14.5V21.5"/><path d="M15.5 11.5V24.5"/><path d="M19.5 15H25"/><path d="M19.5 21H23.5"/></g>
+    <circle cx="30.5" cy="5.5" r="2.4" fill="#7C8A8F"/>
+  </svg>
+    <b>stt-md</b>
+  </div>
+  <button class="tab" data-tab="inicio"><svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><circle cx="8" cy="8" r="1.6"/></svg>Inicio</button>
+  <button class="tab" data-tab="notas"><svg viewBox="0 0 16 16"><path d="M4 2.5h8v11H4zM6 6h4M6 8.5h4M6 11h2.5"/></svg>Notas<span class="cuenta" id="n-notas"></span></button>
+  <button class="tab" data-tab="grabaciones"><svg viewBox="0 0 16 16"><path d="M2.5 8h1M5.5 5v6M8 3v10M10.5 5.5v5M13 7.5v1"/></svg>Grabaciones<span class="cuenta" id="n-fallidas"></span></button>
+  <button class="tab" data-tab="resumen"><svg viewBox="0 0 16 16"><path d="M2.5 13.5h11M4.5 11V8M8 11V4M11.5 11V6.5"/></svg>Resumen y gasto</button>
+  <button class="tab" data-tab="config"><svg viewBox="0 0 16 16"><path d="M2.5 5h6M11.5 5h2M2.5 11h2M7.5 11h6"/><circle cx="10" cy="5" r="1.5"/><circle cx="6" cy="11" r="1.5"/></svg>Configuración</button>
+  <div class="pie"><span class="punto"></span><span id="pie-estado">Listo</span><span class="ver" id="ver"></span></div>
+</nav>
+
+<main>
+<section id="inicio">
+  <div class="cabecera arrastre"><h2>Inicio</h2></div>
+  <div class="centro">
+    <h3 id="titulo">Listo para grabar</h3>
+    <div id="reloj">00:00</div>
+    <div id="onda" aria-hidden="true"></div>
+    <button id="accion"><span class="forma"></span><span id="accion-texto">Empezar reunión</span></button>
+    <div class="chips" role="group" aria-label="Qué se graba">
+      <button id="modo-audio" aria-pressed="true">Solo audio</button>
+      <button id="modo-video" aria-pressed="false">Audio + pantalla</button>
+    </div>
+    <div class="atajo" id="atajo"></div>
+    <div id="fuente"></div>
+  </div>
+  <div id="aviso" hidden><span class="punto"></span><span id="proceso"></span></div>
+</section>
+
+<section id="notas" hidden>
+  <div class="partes">
+    <div class="lista">
+      <div class="cabecera arrastre" style="padding:0 16px"><h2>Notas</h2></div>
+      <div class="busca"><input id="buscar" type="search" placeholder="Buscar" autocomplete="off" spellcheck="false"></div>
+      <ul id="filas"></ul>
+    </div>
+    <div id="detalle"></div>
+  </div>
+</section>
+
+<section id="grabaciones" hidden>
+  <div class="cabecera arrastre"><h2>Grabaciones</h2></div>
+  <div class="cuerpo">
+    <div class="grupo">
+      <h4>Carpeta</h4>
+      <div class="filas">
+        <div class="fila"><div class="que"><b>Grabaciones guardadas</b><span id="retencion"></span></div><span class="valor" id="peso"></span><button class="boton" data-send="recordings">Mostrar</button></div>
+      </div>
+    </div>
+    <div class="grupo">
+      <h4>Todas <span id="n-grabaciones"></span></h4>
+      <div class="filas" id="grabadas"></div>
+    </div>
+    <div class="grupo" id="g-cola">
+      <h4>En proceso</h4>
+      <div class="filas"><div class="fila"><div class="que"><b id="proceso-2"></b></div></div></div>
+    </div>
+    <div class="grupo" id="g-fallidas">
+      <h4>Sin procesar</h4>
+      <div class="filas" id="fallidas"></div>
+    </div>
+  </div>
+</section>
+
+<section id="resumen" hidden>
+  <div class="cabecera arrastre"><h2>Resumen y gasto</h2></div>
+  <div class="cuerpo">
+    <div class="grupo">
+      <h4>Modelo</h4>
+      <div class="filas">
+        <div class="fila"><div class="que"><b>Resumen de las notas</b><span id="modelo"></span></div></div>
+        <div class="fila"><div class="que"><b>API key de Gemini</b><span id="key-estado"></span></div><button class="boton" data-send="key" data-key></button><button class="boton peligro" data-send="remove_key" data-remove-key>Quitar</button></div>
+      </div>
+    </div>
+    <div class="grupo">
+      <h4>Gasto</h4>
+      <div class="filas">
+        <div class="fila"><div class="que"><b>Este mes</b><span id="gasto"></span></div></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="config" hidden>
+  <div class="cabecera arrastre"><h2>Configuración</h2></div>
+  <div class="cuerpo">
+    <div class="grupo">
+      <h4>Grabación</h4>
+      <div class="filas">
+        <div class="fila"><div class="que"><b>Qué se graba</b><span>Se elige antes de empezar una reunión</span></div>
+          <div class="chips"><button id="cfg-audio">Solo audio</button><button id="cfg-video">Audio + pantalla</button></div></div>
+        <div class="fila"><div class="que"><b>Atajo global</b><span>Se cambia en el archivo de configuración</span></div><div class="atajo" id="cfg-atajo"></div></div>
+        <div class="fila"><div class="que"><b>Píldora flotante</b><span>Mientras se graba con la ventana cerrada</span></div><span class="valor" id="cfg-pill"></span></div>
+      </div>
+    </div>
+    <div class="grupo">
+      <h4>Resumen</h4>
+      <div class="filas">
+        <div class="fila"><div class="que"><b>API key de Gemini</b><span id="cfg-key-estado"></span></div><button class="boton" data-send="key" data-key></button><button class="boton peligro" data-send="remove_key" data-remove-key>Quitar</button></div>
+      </div>
+    </div>
+    <div class="grupo">
+      <h4>Archivos</h4>
+      <div class="filas">
+        <div class="fila"><div class="que"><b>Carpeta de notas</b><span id="cfg-notas"></span></div><button class="boton" data-send="notes_folder">Abrir</button></div>
+        <div class="fila"><div class="que"><b>Archivo de configuración</b><span>config.toml, en el editor de texto</span></div><button class="boton" data-send="config">Editar</button></div>
+        <div class="fila"><div class="que"><b>Registro</b><span>stt-md.log</span></div><button class="boton" data-send="log">Abrir</button></div>
+      </div>
+    </div>
+    <div class="grupo">
+      <div class="filas">
+        <div class="fila"><div class="que"><b>Salir de stt-md</b><span>Lo que esté grabando queda en cola</span></div><button class="boton" data-send="quit">Salir</button></div>
+      </div>
+    </div>
+  </div>
+</section>
+</main>
+
+<script>
+const send = (message) => window.ipc.postMessage(message);
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+
+const TABS = ['inicio', 'notas', 'grabaciones', 'resumen', 'config'];
+function show(tab) {
+  for (const name of TABS) $(name).hidden = name !== tab;
+  for (const b of document.querySelectorAll('nav .tab')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
+}
+for (const b of document.querySelectorAll('nav .tab')) b.onclick = () => show(b.dataset.tab);
+show('inicio');
+
+for (const b of document.querySelectorAll('[data-send]')) b.onclick = () => send(b.dataset.send);
+$('accion').onclick = () => send('toggle');
+for (const [id, mode] of [['modo-audio', 'audio'], ['modo-video', 'audio_video'], ['cfg-audio', 'audio'], ['cfg-video', 'audio_video']]) {
+  $(id).onclick = () => send('mode:' + mode);
+}
+
+// The page covers the title bar, so the strips that look like one drag the window.
+document.addEventListener('mousedown', (e) => {
+  if (e.button === 0 && e.target.closest('.arrastre') && !e.target.closest('button,input')) send('drag');
+});
+document.addEventListener('keydown', (e) => {
+  if (!e.metaKey) return;
+  const key = e.key.toLowerCase();
+  if (key === 'w') { e.preventDefault(); send('close'); }
+  if (key === 'q') { e.preventDefault(); send('quit'); }
+  if (key === 'f') { e.preventDefault(); show('notas'); $('buscar').focus(); }
+  const n = Number(key);
+  if (n >= 1 && n <= TABS.length) { e.preventDefault(); show(TABS[n - 1]); }
+});
+
+// The state arrives about once a second. A part is rebuilt only when it
+// changed, so a row is not swapped out from under a click.
+const drawn = {};
+function changed(name, value) {
+  const text = JSON.stringify(value);
+  if (drawn[name] === text) return false;
+  drawn[name] = text;
+  return true;
+}
+
+function keycaps(node, hotkey) {
+  if (!changed(node.id, hotkey)) return;
+  const keys = hotkey.includes('+') ? hotkey.split('+') : Array.from(hotkey);
+  node.replaceChildren(...keys.filter((k) => k.trim()).map((k) => el('kbd', '', k)));
+}
+
+// The meter: the last levels, newest on the right.
+const BARS = 36;
+const levels = new Array(BARS).fill(0);
+const bars = [];
+for (let i = 0; i < BARS; i++) bars.push($('onda').appendChild(el('i')));
+window.sttLevel = (level) => {
+  levels.shift();
+  // RMS of speech is small; the root spreads it over the height.
+  levels.push(Math.min(1, Math.sqrt(Math.max(0, level)) * 2.4));
+  bars.forEach((bar, i) => { bar.style.height = (3 + levels[i] * 33) + 'px'; });
+};
+function flatten() {
+  levels.fill(0);
+  bars.forEach((bar) => { bar.style.height = '3px'; });
+}
+
+let notes = [];
+let selected = 0;
+let query = '';
+$('buscar').oninput = (e) => { query = e.target.value.trim().toLowerCase(); selected = -1; drawNotes(); };
+
+function matches(n) {
+  return !query || (n.title + ' ' + n.when + ' ' + (n.summary || '')).toLowerCase().includes(query);
+}
+
+// The search runs over every note; only the rows near the top are built,
+// and the rest as the list is scrolled.
+const PAGE_ROWS = 60;
+let shown = [];
+let built = 0;
+
+function noteRow([n, i]) {
+  const li = el('li');
+  const b = li.appendChild(el('button'));
+  b.setAttribute('aria-selected', String(i === selected));
+  b.append(el('div', 't', n.title), el('div', 'm', n.when + ' · ' + n.minutes + ' min'));
+  if (n.snippet) b.append(el('div', 's', n.snippet));
+  b.onclick = () => {
+    selected = i;
+    for (const other of $('filas').querySelectorAll('[aria-selected=true]')) other.setAttribute('aria-selected', 'false');
+    b.setAttribute('aria-selected', 'true');
+    drawDetail();
+  };
+  b.ondblclick = () => send('note:' + i);
+  return li;
+}
+
+function moreNotes() {
+  const next = shown.slice(built, built + PAGE_ROWS);
+  built += next.length;
+  $('filas').append(...next.map(noteRow));
+}
+
+$('filas').onscroll = (e) => {
+  const list = e.target;
+  if (built < shown.length && list.scrollTop + list.clientHeight > list.scrollHeight - 400) moreNotes();
+};
+
+function drawNotes() {
+  shown = notes.map((n, i) => [n, i]).filter(([n]) => matches(n));
+  if (!shown.some(([, i]) => i === selected)) selected = shown.length ? shown[0][1] : -1;
+  built = 0;
+  $('filas').replaceChildren();
+  $('filas').scrollTop = 0;
+  if (shown.length === 0) {
+    $('filas').append(el('li', 'vacio', notes.length ? 'Nada con ese texto.' : 'Todavía no hay notas.'));
+  } else {
+    moreNotes();
+  }
+  drawDetail();
+}
+
+function drawRecordings(recordings) {
+  $('n-grabaciones').textContent = recordings.length ? '· ' + recordings.length : '';
+  if (recordings.length === 0) {
+    $('grabadas').replaceChildren(el('div', 'vacio', 'No hay grabaciones en la carpeta.'));
+    return;
+  }
+  $('grabadas').replaceChildren(...recordings.map((r, i) => {
+    const fila = el('div', 'fila');
+    const que = fila.appendChild(el('div', 'que'));
+    const datos = [r.duration, r.size, r.video ? 'Audio + pantalla' : 'Audio'].filter(Boolean).join(' · ');
+    que.append(el('b', '', r.when), el('span', 'mono', datos));
+    que.append(el('span', '', r.note ? 'Nota: ' + r.note : 'Sin nota'));
+    const nota = fila.appendChild(el('button', 'boton', 'Abrir la nota'));
+    nota.disabled = !r.note;
+    nota.onclick = () => send('recording_note:' + i);
+    const finder = fila.appendChild(el('button', 'boton', 'Mostrar en Finder'));
+    finder.onclick = () => send('recording:' + i);
+    return fila;
+  }));
+}
+
+// The two long lists come apart from the state, only when they change.
+window.sttLibrary = (l) => {
+  $('n-notas').textContent = l.notes.length ? String(l.notes.length) : '';
+  if (changed('notes', l.notes)) {
+    // The same note stays open when one is added above it.
+    const open = notes[selected];
+    notes = l.notes;
+    const again = open ? notes.findIndex((n) => n.title === open.title && n.when === open.when) : -1;
+    selected = again >= 0 ? again : 0;
+    drawNotes();
+  }
+  if (changed('recordings', l.recordings)) drawRecordings(l.recordings);
+};
+
+// The summary is Markdown; only its paragraphs, lists and headings are kept.
+function summaryNodes(text) {
+  const out = [];
+  let list = null;
+  for (const raw of text.split('\n')) {
+    const line = raw.trim().replaceAll('**', '');
+    if (!line) { list = null; continue; }
+    const item = line.match(/^[-*]\s+(.*)$/);
+    if (item) {
+      if (!list) out.push(list = el('ul'));
+      list.append(el('li', '', item[1]));
+      continue;
+    }
+    list = null;
+    const head = line.match(/^#+\s+(.*)$/);
+    out.push(head ? el('h4', '', head[1]) : el('p', '', line));
+  }
+  return out;
+}
+
+function drawDetail() {
+  const n = notes[selected];
+  if (!n) { $('detalle').replaceChildren(el('div', 'vacio', 'Elige una nota.')); return; }
+  const i = selected;
+  const acciones = el('div', 'acciones');
+  const boton = (text, message, enabled = true) => {
+    const b = acciones.appendChild(el('button', 'boton', text));
+    b.disabled = !enabled;
+    b.onclick = () => send(message + ':' + i);
+  };
+  boton('Abrir la nota', 'note');
+  boton('Mostrar en la carpeta', 'note_folder');
+  boton('Mostrar la grabación', 'note_recording', !!n.has_recording);
+  if (!n.has_recording) acciones.lastChild.title = 'La grabación ya no está en la carpeta';
+  const texto = el('div', 'texto');
+  if (n.summary) texto.append(...summaryNodes(n.summary));
+  else texto.append(el('p', 'tenue', 'Esta nota no tiene resumen que mostrar aquí.'));
+  $('detalle').replaceChildren(el('h3', '', n.title), el('div', 'm', n.when + ' · ' + n.minutes + ' min'), acciones, texto);
+}
+
+window.sttRender = (s) => {
+  document.body.classList.toggle('grabando', s.recording);
+  // The level has its own, faster updates; this one only starts the meter.
+  if (!s.recording) flatten();
+  else if (!levels.some(Boolean)) window.sttLevel(s.level);
+  $('ver').textContent = 'v' + s.version;
+  const estado = s.recording ? 'Grabando' : (s.processing ? 'Procesando' : 'Listo');
+  $('pie-estado').textContent = s.recording ? 'Grabando ' + s.timer : estado;
+  $('titulo').textContent = s.recording ? 'Grabando' : (s.processing ? 'Procesando' : 'Listo para grabar');
+  $('reloj').textContent = s.timer;
+  $('fuente').textContent = s.recording ? s.source : '';
+  $('accion-texto').textContent = s.recording ? 'Detener reunión' : 'Empezar reunión';
+  for (const id of ['atajo', 'cfg-atajo']) keycaps($(id), s.hotkey || '');
+
+  const video = s.mode === 'audio_video';
+  for (const id of ['modo-audio', 'cfg-audio']) {
+    $(id).setAttribute('aria-pressed', String(!video));
+    $(id).disabled = s.recording;
+  }
+  for (const id of ['modo-video', 'cfg-video']) {
+    $(id).setAttribute('aria-pressed', String(video));
+    $(id).disabled = s.recording || !s.video_supported;
+    $(id).title = s.video_supported ? '' : 'Requiere macOS 15';
+  }
+
+  $('aviso').hidden = !s.processing;
+  $('proceso').textContent = s.processing || '';
+  $('g-cola').hidden = !s.processing;
+  $('proceso-2').textContent = s.processing || '';
+  $('g-fallidas').hidden = s.failed.length === 0;
+  $('n-fallidas').textContent = s.failed.length ? String(s.failed.length) : '';
+  if (changed('failed', s.failed)) $('fallidas').replaceChildren(...s.failed.map((f, i) => {
+    const fila = el('div', 'fila');
+    const que = fila.appendChild(el('div', 'que'));
+    que.append(el('b', '', 'Reunión del ' + f.label), el('span', '', 'No se pudo convertir en nota'));
+    const b = fila.appendChild(el('button', 'boton', 'Reintentar'));
+    b.onclick = () => send('retry:' + i);
+    return fila;
+  }));
+
+  $('peso').textContent = s.recordings;
+  $('retencion').textContent = s.keep_days ? 'Se borran a los ' + s.keep_days + ' días' : 'Se guardan hasta que las borres';
+  $('modelo').textContent = s.summary;
+  $('gasto').textContent = s.spend;
+  for (const id of ['key-estado', 'cfg-key-estado']) $(id).textContent = s.has_key ? 'Guardada en el Llavero' : 'Sin configurar: se resume con el modelo local';
+  for (const b of document.querySelectorAll('[data-key]')) b.textContent = s.has_key ? 'Cambiar…' : 'Configurar…';
+  for (const b of document.querySelectorAll('[data-remove-key]')) b.hidden = !s.has_key;
+  $('cfg-notas').textContent = s.notes_dir || '';
+  $('cfg-pill').textContent = s.pill ? 'Activada' : 'Desactivada';
+};
+
+send('ready');
+</script>
+</body>
+</html>

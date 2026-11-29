@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>stt-md</title>
+<style>
+/*fonts*/
+:root{
+  --cal:#FAFAF8; --piedra:#E3E1DB; --liquen:#9AA39C; --niebla:#7C8A8F; --ceniza:#5E6368; --grafito:#1D1F22;
+  color-scheme:light dark;
+  --fondo:var(--cal); --linea:var(--piedra); --texto:var(--grafito);
+  --mono:'Geist Mono',ui-monospace,'SF Mono',Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root{--fondo:var(--grafito); --linea:#383C41; --texto:var(--cal)}
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:var(--fondo);color:var(--texto);user-select:none;-webkit-user-select:none;cursor:default}
+body{border:1px solid var(--linea);display:flex;align-items:center;gap:10px;padding:0 8px 0 14px}
+.punto{width:8px;height:8px;border-radius:50%;background:var(--texto);animation:pulso 1.4s ease-in-out infinite;flex:none}
+@keyframes pulso{50%{opacity:.25}}
+#reloj{font:400 13px var(--mono);font-variant-numeric:tabular-nums;min-width:44px}
+#onda{flex:1;display:flex;align-items:center;justify-content:center;gap:2px;height:24px}
+#onda i{width:2px;height:2px;border-radius:1px;background:var(--niebla);transition:height .1s linear}
+button{flex:none;width:28px;height:28px;border-radius:50%;border:0;background:var(--texto);display:flex;align-items:center;justify-content:center;cursor:default}
+button:hover{opacity:.85}
+button span{width:10px;height:10px;border-radius:2px;background:var(--fondo)}
+</style>
+</head>
+<body title="Doble clic: abrir la ventana">
+<span class="punto"></span>
+<span id="reloj">00:00</span>
+<div id="onda" aria-hidden="true"></div>
+<button id="detener" title="Detener reunión" aria-label="Detener reunión"><span></span></button>
+<script>
+const send = (message) => window.ipc.postMessage(message);
+const BARS = 22;
+const levels = new Array(BARS).fill(0);
+const bars = [];
+const onda = document.getElementById('onda');
+for (let i = 0; i < BARS; i++) bars.push(onda.appendChild(document.createElement('i')));
+window.sttLevel = (level) => {
+  levels.shift();
+  levels.push(Math.min(1, Math.sqrt(Math.max(0, level)) * 2.4));
+  bars.forEach((bar, i) => { bar.style.height = (2 + levels[i] * 20) + 'px'; });
+};
+window.sttRender = (s) => { document.getElementById('reloj').textContent = s.timer; };
+document.getElementById('detener').onclick = () => send('toggle');
+document.addEventListener('mousedown', (e) => {
+  if (e.button === 0 && !e.target.closest('button')) send('drag');
+});
+document.addEventListener('dblclick', (e) => {
+  if (!e.target.closest('button')) send('show');
+});
+send('ready');
+</script>
+</body>
+</html>

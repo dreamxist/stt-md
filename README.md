@@ -41,6 +41,34 @@ A 3 MB macOS menubar app that turns your meetings into structured Markdown notes
               └────────────────────────────────────────────────┘
 ```
 
+## La ventana
+
+Además del menú, stt-md tiene una ventana de escritorio (860×600, con barra lateral) desde la que se hace todo lo que hace el menú:
+
+- **Inicio:** el botón de grabar al centro, el modo (Solo audio / Audio + pantalla), el atajo global, el reloj y el nivel del micrófono en vivo.
+- **Notas:** todo el historial, de la más nueva a la más antigua, con un buscador que cubre todas las notas (también las que están en la carpeta de notas y no en el historial reciente); cada fila tiene título, fecha, duración y la primera línea del resumen. A la derecha, el resumen y botones para abrir la nota, mostrarla en su carpeta y mostrar la grabación.
+- **Grabaciones:** cuánto ocupa la carpeta y la lista de grabaciones: fecha, duración, tamaño, si es audio o audio + pantalla y la nota que salió de ella, con botones para mostrarla en Finder y abrir la nota. Desde la ventana no se borra nada. También lo que está en proceso y las reuniones sin procesar, con «Reintentar».
+- **Resumen y gasto:** el modelo que resume, la API key y el gasto del mes.
+- **Configuración:** filas agrupadas para el modo de captura, la API key, la carpeta de notas, `config.toml` y el log.
+
+Cómo se comporta:
+
+- **Abrirla:** «Abrir ventana de stt-md» en el menú, `stt-md show` desde una terminal, o abrir stt-md otra vez desde Spotlight, Finder o el Launchpad mientras ya está corriendo. Se abre centrada en la pantalla donde está el puntero, con el tamaño que tenía la última vez, y deja una línea `window opened: …` en el log con su posición final.
+- **Mientras está abierta** la app aparece en el Dock y en Cmd-Tab. Al cerrarla (botón rojo o ⌘W) vuelve a vivir solo en la menubar; la grabación y la cola siguen igual.
+- **Al iniciar sesión no se abre:** el arranque automático deja solo el ícono de la menubar.
+- **Salir** desde la ventana (o con ⌘Q) hace lo mismo que «Salir» en el menú: lo que se esté grabando queda en cola.
+- **Teclado:** ⌘1 a ⌘5 cambian de sección y ⌘F busca en las notas.
+
+Con `recording_pill = true` en `config.toml`, mientras se graba con la ventana cerrada aparece una píldora flotante, siempre encima, con el reloj, el nivel y un botón para detener; doble clic en ella abre la ventana.
+
+La ventana usa la paleta ZUPAL (Cal, Bruma, Piedra, Liquen, Niebla, Ceniza, Grafito) y son dos páginas HTML (`src/app/ui/index.html` y `pill.html`) dentro del WebKit del sistema. Inter Tight y Geist Mono van dentro de la app (`assets/fonts`, recortadas al alfabeto latino), así que se ve igual en un Mac que no las tiene instaladas.
+
+La ventana y la píldora siguen la apariencia de macOS y cambian en vivo con ella. El tema oscuro es la misma paleta invertida: fondo Grafito, texto Cal, superficies y líneas derivadas de Grafito, y el botón principal en Cal con texto Grafito.
+
+### El ícono
+
+El ícono nuevo es un anillo de una sola línea con una onda que se convierte en líneas de texto y el punto Niebla, sobre una ficha Cal. El original es `assets/icon.svg`; `AppIcon.icns`, `icon.png` e `icon-256.png` salen de él. El glifo de la menubar es `assets/tray.svg` (`tray.png`, 36 px), cargado como imagen plantilla para que macOS lo pinte según el tema.
+
 ## Pipeline
 
 ```mermaid
@@ -207,6 +235,7 @@ The shortcut starts and stops a recording from any app. The same thing is availa
 /Applications/stt-md.app/Contents/MacOS/stt-md start --video   # this meeting with screen video (--audio: without)
 /Applications/stt-md.app/Contents/MacOS/stt-md status   # JSON: recording, queue, stage
 /Applications/stt-md.app/Contents/MacOS/stt-md quit     # what was recording stays queued
+/Applications/stt-md.app/Contents/MacOS/stt-md show     # abre la ventana, o la trae al frente
 ```
 
 ### Audio + video (macOS 15+)
@@ -220,6 +249,7 @@ With video, the main display is recorded to `<ts>.mp4` next to the WAVs: HEVC en
 ```toml
 auto_stop_silence_min = 15   # default; 0 disables it
 # keep_recordings_days = 30  # default: keep every WAV forever
+# recording_pill = true      # default false: floating pill while recording with the window closed
 ```
 
 A recording with no voice on either track for `auto_stop_silence_min` minutes stops by itself and its note is processed; the duration ends at the last voice. A reminder comes first, at 5 minutes. `keep_recordings_days` deletes old WAVs (an hour of meeting is about 500 MB); recordings still waiting to become a note are never deleted.
@@ -310,11 +340,13 @@ src/
 ├── main.rs              # event loop: menu, shortcut, control socket, recording watchdogs
 ├── app/
 │   ├── menu.rs          # the tray menu and what each click means
-│   └── icon.rs          # menubar glyph cut out of the app icon
+│   ├── icon.rs          # menubar glyph, loaded from assets/tray.png as a template image
+│   ├── window.rs        # the app window: page state, and page clicks mapped to menu actions
+│   └── ui/index.html    # the window's page (ZUPAL palette)
 ├── lib.rs               # module re-exports
 ├── pipeline.rs          # recording → note; shared by the app, --selftest and test-e2e
 ├── jobs.rs              # persistent queue, background worker, crash recovery, retention
-├── control.rs           # `stt-md toggle|start|stop|status` over a Unix socket
+├── control.rs           # `stt-md toggle|start|stop|status|show` over a Unix socket
 ├── history.rs           # notes written, for "Notas recientes"
 ├── logging.rs           # timestamped log file when there is no terminal
 ├── activity.rs          # keeps macOS from napping the app while it works
@@ -373,9 +405,11 @@ STT_MD_HOME=/tmp/stt-md-dev ./target/release/stt-md
 ## Design notes
 
 <details>
-<summary>Why no Tauri / Electron / webview</summary>
+<summary>Why no Tauri / Electron</summary>
 
-The whole app is a state machine driving a tray icon and a worker thread. There's no UI to render — the only visual is the menubar icon and a context menu. Pulling in a webview would multiply binary size by ~50× for nothing. `tao` + `tray-icon` from the Tauri team give native AppKit menus directly.
+The whole app is a state machine driving a tray icon and a worker thread. `tao` + `tray-icon` from the Tauri team give native AppKit menus directly.
+
+La ventana no cambia eso: es una página HTML que `wry` muestra en el WKWebView que ya trae macOS, sin motor web propio ni Node. Solo existe mientras está abierta, y cada clic pasa por las mismas acciones que el menú.
 </details>
 
 <details>
@@ -419,9 +453,12 @@ PRs welcome — especially for translations, alternative vault layouts, or the W
 
 [MIT](./LICENSE) — do whatever you want, no warranty.
 
+The bundled fonts, Inter Tight and Geist Mono, are under the SIL Open Font License 1.1; their licenses are in [`assets/fonts`](./assets/fonts).
+
 ## Acknowledgements
 
 - [whisper.cpp](https://github.com/ggerganov/whisper.cpp) — local STT
 - [Ollama](https://ollama.ai) — local LLM runtime
 - [stt-tomi / Meetily](https://github.com/Zackriya-Solutions/meeting-minutes) — the heavyweight cousin this learned from
-- [tao](https://github.com/tauri-apps/tao) + [tray-icon](https://github.com/tauri-apps/tray-icon) — native menubar without a webview
+- [tao](https://github.com/tauri-apps/tao) + [tray-icon](https://github.com/tauri-apps/tray-icon) — native menubar and window
+- [wry](https://github.com/tauri-apps/wry) — the window's page on the system WebKit

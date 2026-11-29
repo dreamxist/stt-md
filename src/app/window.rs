@@ -1,0 +1,1187 @@
+//! The app window: everything the menubar does, with room to read it.
+//!
+//! The page is plain HTML in `ui/index.html`. Rust pushes the whole state to
+//! it as JSON on every redraw, the lists of notes and recordings when they
+//! change, and the page answers with one short message per click through
+//! `window.ipc.postMessage`.
+
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Datelike, Local};
+use objc2::runtime::AnyObject;
+use objc2::{class, msg_send, sel};
+use serde::Serialize;
+use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::event_loop::EventLoopWindowTarget;
+use tao::platform::macos::{WindowBuilderExtMacOS, WindowExtMacOS};
+use tao::window::{Theme, Window, WindowBuilder, WindowId};
+use wry::http::Request;
+use wry::{WebView, WebViewBuilder};
+
+use stt_md::history::HistoryEntry;
+use stt_md::jobs::Job;
+use stt_md::library::{self, Recording};
+use stt_md::paths;
+use stt_md::recording::CaptureMode;
+use stt_md::usage::month_short_es;
+
+use super::menu::Action;
+
+const PAGE: &str = include_str!("ui/index.html");
+const PILL_PAGE: &str = include_str!("ui/pill.html");
+/// Where the pages leave room for the fonts.
+const FONTS_SLOT: &str = "/*fonts*/";
+// Both under the SIL Open Font License, which travels with them in
+// `assets/fonts`. Cut down to the Latin the app writes and to the weights the
+// pages use.
+const INTER_TIGHT: &[u8] = include_bytes!("../../assets/fonts/InterTight.woff2");
+const GEIST_MONO: &[u8] = include_bytes!("../../assets/fonts/GeistMono.woff2");
+const DEFAULT_SIZE: (f64, f64) = (860.0, 600.0);
+const MIN_SIZE: (f64, f64) = (720.0, 480.0);
+const PILL_SIZE: (f64, f64) = (232.0, 44.0);
+/// How far the pill sits from the bottom of the screen.
+const PILL_MARGIN: f64 = 96.0;
+const SUMMARY_CHARS: usize = 1500;
+const SNIPPET_CHARS: usize = 160;
+/// How long starting the capture may take before the meeting is timestamped.
+const RECORDING_LEAD_SECS: i64 = 5;
+// What the pages call `--fondo`, light and dark. The native windows are
+// painted with it so nothing else shows before the page has drawn.
+const CAL: (u8, u8, u8) = (0xFA, 0xFA, 0xF8);
+const GRAFITO: (u8, u8, u8) = (0x1D, 0x1F, 0x22);
+
+/// What a click in the window asks for. Notes and failed meetings travel as
+/// their position in the list the page was last given.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiCommand {
+    /// The page loaded and wants the state.
+    Ready,
+    Toggle,
+    SetCaptureMode(CaptureMode),
+    OpenNote(usize),
+    /// Show the note's file in Finder.
+    NoteFolder(usize),
+    /// Show the meeting's recording in Finder.
+    NoteRecording(usize),
+    /// Show a row of the recordings list in Finder.
+    Recording(usize),
+    /// Open the note written from a row of the recordings list.
+    RecordingNote(usize),
+    Retry(usize),
+    ShowNotesFolder,
+    EditConfig,
+    OpenLog,
+    ShowRecordings,
+    ConfigureKey,
+    RemoveKey,
+    Close,
+    Quit,
+    /// From the pill: bring up the app window.
+    Show,
+    /// A press on the part of the page that stands in for the title bar.
+    Drag,
+}
+
+impl UiCommand {
+    pub fn parse(message: &str) -> Option<Self> {
+        let (word, arg) = match message.trim().split_once(':') {
+            Some((word, arg)) => (word, Some(arg)),
+            None => (message.trim(), None),
+        };
+        let index = || arg.and_then(|a| a.parse::<usize>().ok());
+        Some(match (word, arg) {
+            ("ready", None) => Self::Ready,
+            ("toggle", None) => Self::Toggle,
+            ("mode", Some(mode)) => Self::SetCaptureMode(CaptureMode::parse(mode)?),
+            ("note", Some(_)) => Self::OpenNote(index()?),
+            ("note_folder", Some(_)) => Self::NoteFolder(index()?),
+            ("note_recording", Some(_)) => Self::NoteRecording(index()?),
+            ("recording", Some(_)) => Self::Recording(index()?),
+            ("recording_note", Some(_)) => Self::RecordingNote(index()?),
+            ("retry", Some(_)) => Self::Retry(index()?),
+            ("notes_folder", None) => Self::ShowNotesFolder,
+            ("config", None) => Self::EditConfig,
+            ("log", None) => Self::OpenLog,
+            ("recordings", None) => Self::ShowRecordings,
+            ("key", None) => Self::ConfigureKey,
+            ("remove_key", None) => Self::RemoveKey,
+            ("close", None) => Self::Close,
+            ("quit", None) => Self::Quit,
+            ("show", None) => Self::Show,
+            ("drag", None) => Self::Drag,
+            _ => return None,
+        })
+    }
+
+    /// The menu action this click stands for, so the window and the menu run
+    /// the same code. `recent`, `failed` and `recordings` are the lists the
+    /// page was last given; a position outside them is a click on a row that
+    /// is gone. `Ready`, `Close` and `Drag` are about the window itself and
+    /// have no action.
+    pub fn action(
+        self,
+        recent: &[HistoryEntry],
+        failed: &[Job],
+        recordings: &[RecordingRow],
+    ) -> Option<Action> {
+        Some(match self {
+            Self::Recording(i) => Action::Reveal(recordings.get(i)?.file.clone()),
+            Self::RecordingNote(i) => Action::OpenNote(recordings.get(i)?.note.clone()?),
+            Self::Ready | Self::Close | Self::Drag => return None,
+            Self::Show => Action::ShowWindow,
+            Self::NoteFolder(i) => Action::Reveal(recent.get(i)?.note_path.clone()),
+            Self::NoteRecording(i) => {
+                Action::Reveal(recording_for(&paths::recordings_dir(), recent.get(i)?)?)
+            }
+            Self::Toggle => Action::Toggle,
+            Self::SetCaptureMode(mode) => Action::SetCaptureMode(mode),
+            Self::OpenNote(i) => Action::OpenNote(recent.get(i)?.note_path.clone()),
+            Self::Retry(i) => Action::Retry(failed.get(i)?.clone()),
+            Self::ShowNotesFolder => Action::ShowNotesFolder,
+            Self::EditConfig => Action::EditConfig,
+            Self::OpenLog => Action::OpenLog,
+            Self::ShowRecordings => Action::ShowRecordings,
+            Self::ConfigureKey => Action::ConfigureKey,
+            Self::RemoveKey => Action::RemoveKey,
+            Self::Quit => Action::Quit,
+        })
+    }
+}
+
+/// Everything the page draws but the two long lists, which travel apart in
+/// [`Library`]. It is sent whole on every push, so the page keeps no state of
+/// its own and a reload shows the truth.
+#[derive(Debug, Clone, Serialize)]
+pub struct PageState {
+    pub version: &'static str,
+    pub recording: bool,
+    pub timer: String,
+    /// What is being captured ("mic + sistema"); empty when idle.
+    pub source: String,
+    pub hotkey: Option<String>,
+    pub mode: &'static str,
+    pub video_supported: bool,
+    pub processing: Option<String>,
+    pub failed: Vec<PageFailed>,
+    pub summary: String,
+    pub spend: String,
+    pub has_key: bool,
+    /// Size of the recordings folder, as text ("1,2 GB").
+    pub recordings: String,
+    /// Microphone level right now, 0 to 1.
+    pub level: f32,
+    /// Whether the floating pill is turned on in the config.
+    pub pill: bool,
+    pub keep_days: Option<u32>,
+    pub notes_dir: String,
+}
+
+impl PageState {
+    pub fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "null".to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PageFailed {
+    pub label: String,
+}
+
+impl From<&Job> for PageFailed {
+    fn from(job: &Job) -> Self {
+        Self { label: job.label() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PageNote {
+    pub title: String,
+    pub when: String,
+    pub minutes: i64,
+    /// First line of the note's summary, for the list.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub snippet: String,
+    /// The note's «Resumen» section, for the detail view.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_recording: bool,
+}
+
+/// "10 nov 17:05", with the year when it is not `this_year`: the lists go
+/// back as far as the notes do.
+fn when_es(at: DateTime<Local>, this_year: i32) -> String {
+    let when = format!("{} {} {}", at.day(), month_short_es(at.date_naive()), at.format("%H:%M"));
+    match at.year() == this_year {
+        true => when,
+        false => format!("{when} {}", at.year()),
+    }
+}
+
+impl From<&HistoryEntry> for PageNote {
+    fn from(entry: &HistoryEntry) -> Self {
+        Self {
+            when: when_es(entry.at, Local::now().year()),
+            title: entry.title.clone(),
+            minutes: entry.duration_min,
+            snippet: String::new(),
+            summary: String::new(),
+            has_recording: false,
+        }
+    }
+}
+
+/// What only the disk knows about a note.
+struct NoteFiles {
+    summary: String,
+    /// The screen video, which the note pipeline moves next to the note.
+    video: Option<PathBuf>,
+    /// The meeting's audio, while it is still in the recordings folder.
+    audio: Option<PathBuf>,
+}
+
+impl NoteFiles {
+    fn read(recordings: &Path, entry: &HistoryEntry) -> Self {
+        let text = std::fs::read_to_string(&entry.note_path).unwrap_or_default();
+        // The video's path is relative to the folder the notes hang from,
+        // which is one of the note's ancestors.
+        let video = video_of(&text).and_then(|rel| {
+            entry.note_path.ancestors().skip(1).map(|dir| dir.join(&rel)).find(|p| p.is_file())
+        });
+        let audio = library::field(&text, "audio")
+            .map(|name| recordings.join(name))
+            .filter(|path| path.is_file())
+            .or_else(|| stamped_recording(recordings, entry));
+        Self { summary: summary_of(&text), video, audio }
+    }
+}
+
+impl PageNote {
+    /// The row with what only the disk knows: the summary written in the
+    /// note and whether its recording is still around.
+    fn with(entry: &HistoryEntry, files: &NoteFiles) -> Self {
+        Self {
+            snippet: snippet_of(&files.summary),
+            summary: files.summary.clone(),
+            has_recording: files.video.is_some() || files.audio.is_some(),
+            ..Self::from(entry)
+        }
+    }
+}
+
+/// The text under the note's «## Resumen» heading, up to the next section.
+fn summary_of(note: &str) -> String {
+    let body: Vec<&str> = note
+        .lines()
+        .skip_while(|l| l.trim() != "## Resumen")
+        .skip(1)
+        .take_while(|l| !l.starts_with("## "))
+        .collect();
+    body.join("\n").trim().chars().take(SUMMARY_CHARS).collect()
+}
+
+fn snippet_of(summary: &str) -> String {
+    summary
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['-', '*', '#', ' ']))
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .replace("**", "")
+        .chars()
+        .take(SNIPPET_CHARS)
+        .collect()
+}
+
+/// The recording of a meeting, if it is still on disk: its video, else its
+/// audio in the recordings folder.
+pub fn recording_for(recordings: &Path, entry: &HistoryEntry) -> Option<PathBuf> {
+    let files = NoteFiles::read(recordings, entry);
+    files.video.or(files.audio)
+}
+
+/// For a note that does not name its audio. Files in the recordings folder
+/// are named after the second the capture started, which is a moment before
+/// the meeting's own start time is taken.
+fn stamped_recording(recordings: &Path, entry: &HistoryEntry) -> Option<PathBuf> {
+    (0..=RECORDING_LEAD_SECS).find_map(|back| {
+        let base = (entry.at - chrono::Duration::seconds(back))
+            .format("%Y-%m-%d-%H%M%S")
+            .to_string();
+        [".mp4", "-mic.wav", ".wav"]
+            .iter()
+            .map(|suffix| recordings.join(format!("{base}{suffix}")))
+            .find(|path| path.exists())
+    })
+}
+
+fn video_of(note: &str) -> Option<String> {
+    library::field(note, "video")
+}
+
+/// A row of the recordings list, as the page draws it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PageRecording {
+    pub when: String,
+    /// "41 min"; empty while the recording is being written.
+    pub duration: String,
+    pub size: String,
+    pub video: bool,
+    /// Title of the note written from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// What a click on a row of the recordings list needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingRow {
+    pub file: PathBuf,
+    pub note: Option<PathBuf>,
+}
+
+fn duration_es(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        _ => format!("{} h {:02} min", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+fn size_es(bytes: u64) -> String {
+    let (value, unit) = match bytes as f64 {
+        b if b >= 1e9 => (b / 1e9, "GB"),
+        b => (b / 1e6, "MB"),
+    };
+    format!("{} {unit}", format!("{value:.1}").replace('.', ","))
+}
+
+/// The two long lists of the window: every note and every recording. They
+/// are read off the main thread and handed to the page whole when they
+/// change, apart from the state that goes every second.
+#[derive(Debug, Clone, Default)]
+pub struct Library {
+    /// In the order of the page's rows, so a click's position finds its note.
+    pub notes: Vec<HistoryEntry>,
+    pub recordings: Vec<RecordingRow>,
+    /// `{notes, recordings}` as the page reads it.
+    pub json: String,
+}
+
+impl Library {
+    pub fn load(history_file: &Path, notes_root: &Path, recordings_dir: &Path) -> Self {
+        let notes = library::notes(history_file, notes_root);
+        let files: Vec<NoteFiles> =
+            notes.iter().map(|entry| NoteFiles::read(recordings_dir, entry)).collect();
+        let page_notes: Vec<PageNote> =
+            notes.iter().zip(&files).map(|(entry, files)| PageNote::with(entry, files)).collect();
+        let found = library::recordings(recordings_dir);
+        let (recordings, page_recordings): (Vec<_>, Vec<_>) =
+            found.iter().filter_map(|r| recording_row(r, &notes, &files)).unzip();
+        #[derive(Serialize)]
+        struct Page<'a> {
+            notes: &'a [PageNote],
+            recordings: &'a [PageRecording],
+        }
+        let json = serde_json::to_string(&Page { notes: &page_notes, recordings: &page_recordings })
+            .unwrap_or_else(|_| "null".to_string());
+        Self { notes, recordings, json }
+    }
+}
+
+fn recording_row(
+    recording: &Recording,
+    notes: &[HistoryEntry],
+    files: &[NoteFiles],
+) -> Option<(RecordingRow, PageRecording)> {
+    let note = files
+        .iter()
+        .position(|f| f.audio.as_ref().is_some_and(|audio| recording.files.contains(audio)));
+    Some((
+        RecordingRow {
+            file: recording.files.first()?.clone(),
+            note: note.map(|i| notes[i].note_path.clone()),
+        },
+        PageRecording {
+            when: when_es(recording.at, Local::now().year()),
+            duration: recording.secs.map(duration_es).unwrap_or_default(),
+            size: size_es(recording.bytes),
+            // The video leaves the folder once its note is written.
+            video: recording.video || note.is_some_and(|i| files[i].video.is_some()),
+            note: note.map(|i| notes[i].title.clone()),
+        },
+    ))
+}
+
+/// The page with the two fonts written into it, so it draws the same on a
+/// machine that does not have them installed. A page given as a string has
+/// nowhere to fetch them from.
+fn with_fonts(page: &str) -> String {
+    let face = |family: &str, weight: &str, font: &[u8]| {
+        format!(
+            "@font-face{{font-family:'{family}';font-weight:{weight};font-style:normal;\
+             src:url(data:font/woff2;base64,{}) format('woff2')}}",
+            base64(font)
+        )
+    };
+    let faces = face("Inter Tight", "400 500", INTER_TIGHT) + &face("Geist Mono", "400", GEIST_MONO);
+    page.replacen(FONTS_SLOT, &faces, 1)
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            out.push(match i <= chunk.len() {
+                true => ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char,
+                false => '=',
+            });
+        }
+    }
+    out
+}
+
+/// Top-left corner that centres a window on a screen, all in points.
+fn centred(screen_at: (f64, f64), screen: (f64, f64), window: (f64, f64)) -> (f64, f64) {
+    (
+        screen_at.0 + ((screen.0 - window.0) / 2.0).max(0.0),
+        screen_at.1 + ((screen.1 - window.1) / 2.0).max(0.0),
+    )
+}
+
+/// "860 600", as the window size is kept between launches.
+fn parse_size(text: &str) -> Option<(f64, f64)> {
+    let mut parts = text.split_whitespace().map(|p| p.parse::<f64>().ok());
+    let (w, h) = (parts.next()??, parts.next()??);
+    (w.is_finite() && h.is_finite()).then(|| (w.max(MIN_SIZE.0), h.max(MIN_SIZE.1)))
+}
+
+fn backdrop(theme: Theme) -> (u8, u8, u8) {
+    match theme {
+        Theme::Dark => GRAFITO,
+        _ => CAL,
+    }
+}
+
+/// Position and size in points of the screen the pointer is on, falling back
+/// to the main one.
+fn pointer_screen(target: &EventLoopWindowTarget<()>) -> Option<((f64, f64), (f64, f64))> {
+    // tao reports the pointer scaled by the main screen's factor; CoreGraphics
+    // looks screens up in points.
+    let main_scale = target.primary_monitor().map_or(1.0, |m| m.scale_factor());
+    let monitor = target
+        .cursor_position()
+        .ok()
+        .and_then(|p| target.monitor_from_point(p.x / main_scale, p.y / main_scale))
+        .or_else(|| target.primary_monitor())?;
+    let scale = monitor.scale_factor();
+    let at = monitor.position().to_logical::<f64>(scale);
+    let size = monitor.size().to_logical::<f64>(scale);
+    Some(((at.x, at.y), (size.width, size.height)))
+}
+
+/// Brings the app to the front. `show` usually comes from another process
+/// (the CLI, or a second copy opened from Spotlight), and since macOS 14 an
+/// app in the background is only activated through `activate`. The older
+/// call stays for the systems before it and as a second ask: it costs
+/// nothing when the first one worked.
+fn activate_app() {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let cooperative: bool = msg_send![app, respondsToSelector: sel!(activate)];
+        if cooperative {
+            let _: () = msg_send![app, activate];
+        }
+        let _: () = msg_send![app, activateIgnoringOtherApps: true];
+    }
+}
+
+/// Paints the window behind its page. Straight to AppKit: tao 0.30 passes
+/// the 0–255 components to `NSColor` unscaled, which comes out white.
+fn paint_backdrop(window: &Window, theme: Theme) {
+    let (r, g, b) = backdrop(theme);
+    let part = |c: u8| f64::from(c) / 255.0;
+    unsafe {
+        let color: *mut AnyObject = msg_send![
+            class!(NSColor),
+            colorWithSRGBRed: part(r),
+            green: part(g),
+            blue: part(b),
+            alpha: 1.0f64
+        ];
+        let ns_window = window.ns_window() as *mut AnyObject;
+        let _: () = msg_send![ns_window, setBackgroundColor: color];
+    }
+}
+
+pub struct AppWindow {
+    // Before the window: fields drop in order, and the webview has to leave
+    // its window while the window still exists.
+    webview: WebView,
+    window: Window,
+}
+
+impl AppWindow {
+    /// Builds the window hidden, centred on the screen with the pointer, at
+    /// the size it was last left at. [`Self::present`] shows it.
+    /// `on_message` runs on the main thread for every message the page sends.
+    pub fn open(
+        target: &EventLoopWindowTarget<()>,
+        on_message: impl Fn(String) + 'static,
+    ) -> anyhow::Result<Self> {
+        let size = std::fs::read_to_string(paths::window_size_file())
+            .ok()
+            .and_then(|text| parse_size(&text))
+            .unwrap_or(DEFAULT_SIZE);
+        let mut builder = WindowBuilder::new()
+            .with_title("stt-md")
+            .with_inner_size(LogicalSize::new(size.0, size.1))
+            .with_min_inner_size(LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1))
+            // Shown once the page is attached and the frame is final: a
+            // window ordered front while it was still being put together is
+            // what came up off screen.
+            .with_visible(false)
+            // The page draws under the title bar; the sidebar leaves room
+            // for the traffic lights.
+            .with_titlebar_transparent(true)
+            .with_fullsize_content_view(true)
+            .with_title_hidden(true);
+        if let Some((at, screen)) = pointer_screen(target) {
+            let (x, y) = centred(at, screen, size);
+            builder = builder.with_position(LogicalPosition::new(x, y));
+        }
+        let window = builder.build(target)?;
+        paint_backdrop(&window, window.theme());
+        let webview = WebViewBuilder::new()
+            .with_html(with_fonts(PAGE))
+            // The web view would otherwise be white until the page draws,
+            // which flashes when the system is in dark mode.
+            .with_transparent(true)
+            .with_ipc_handler(move |request: Request<String>| on_message(request.into_body()))
+            .build(&window)?;
+        Ok(Self { webview, window })
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    /// The system changed appearance. The page follows on its own; the
+    /// window behind it does not.
+    pub fn set_theme(&self, theme: Theme) {
+        paint_backdrop(&self.window, theme);
+    }
+
+    /// Puts the window on screen, in front and key, and the app with it.
+    pub fn present(&self) {
+        self.window.set_minimized(false);
+        self.window.set_visible(true);
+        // Also when the app does not get to be the active one: the window
+        // still has to be seen.
+        unsafe {
+            let ns_window = self.window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        }
+        activate_app();
+        self.make_key();
+    }
+
+    /// Asks for key now: tao's `set_focus` only queues the request, so the
+    /// window is not key yet when it returns.
+    pub fn make_key(&self) {
+        unsafe {
+            let ns_window = self.window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        }
+    }
+
+    /// Key is only granted once the app is the active one, which macOS
+    /// decides a moment after it is asked.
+    pub fn is_key(&self) -> bool {
+        self.window.is_focused()
+    }
+
+    /// Where the window ended up, for the log.
+    pub fn frame_line(&self) -> String {
+        let scale = self.window.scale_factor();
+        let at = self
+            .window
+            .outer_position()
+            .map(|p| p.to_logical::<f64>(scale))
+            .unwrap_or(LogicalPosition::new(f64::NAN, f64::NAN));
+        let size = self.window.outer_size().to_logical::<f64>(scale);
+        let screen = self
+            .window
+            .current_monitor()
+            .and_then(|m| m.name())
+            .unwrap_or_else(|| "?".to_string());
+        format!(
+            "{:.0}x{:.0} at {:.0},{:.0} on «{screen}» (scale {scale}, visible {}, key {})",
+            size.width,
+            size.height,
+            at.x,
+            at.y,
+            self.window.is_visible(),
+            self.window.is_focused(),
+        )
+    }
+
+    /// Remembers the size for the next time the window opens.
+    pub fn save_size(&self) {
+        let size = self.window.inner_size().to_logical::<f64>(self.window.scale_factor());
+        let _ = std::fs::write(
+            paths::window_size_file(),
+            format!("{:.0} {:.0}", size.width, size.height),
+        );
+    }
+
+    /// The page has no title bar of its own to grab; it asks for this.
+    pub fn drag(&self) {
+        let _ = self.window.drag_window();
+    }
+
+    /// Hands the page the state as it stands now. A page still loading has no
+    /// `sttRender` yet; it asks with `ready` once it does. A state that fails
+    /// to serialize arrives as `null` and is skipped by the same guard.
+    pub fn push(&self, state: &PageState) {
+        push_state(&self.webview, state);
+    }
+
+    /// The lists of notes and recordings, when they change or the page asks.
+    pub fn library(&self, library: &Library) {
+        let script = format!(
+            "(l => l && window.sttLibrary && window.sttLibrary(l))({});",
+            if library.json.is_empty() { "null" } else { &library.json }
+        );
+        if let Err(e) = self.webview.evaluate_script(&script) {
+            eprintln!("[stt-md] could not update the window's lists: {e}");
+        }
+    }
+
+    /// Only the microphone level, between two full states, so the meter
+    /// moves without redrawing the page.
+    pub fn level(&self, level: f32) {
+        push_level(&self.webview, level);
+    }
+}
+
+fn push_state(webview: &WebView, state: &PageState) {
+    let script = format!(
+        "(s => s && window.sttRender && window.sttRender(s))({});",
+        state.to_json()
+    );
+    if let Err(e) = webview.evaluate_script(&script) {
+        eprintln!("[stt-md] could not update the window: {e}");
+    }
+}
+
+fn push_level(webview: &WebView, level: f32) {
+    let level = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+    let _ = webview.evaluate_script(&format!("window.sttLevel && window.sttLevel({level});"));
+}
+
+/// The floating pill: timer, level and a stop button while a meeting is
+/// being recorded and the app window is closed.
+pub struct Pill {
+    // Same order as `AppWindow`, for the same reason.
+    webview: WebView,
+    window: Window,
+}
+
+impl Pill {
+    pub fn open(
+        target: &EventLoopWindowTarget<()>,
+        on_message: impl Fn(String) + 'static,
+    ) -> anyhow::Result<Self> {
+        let mut builder = WindowBuilder::new()
+            .with_title("stt-md")
+            .with_inner_size(LogicalSize::new(PILL_SIZE.0, PILL_SIZE.1))
+            .with_resizable(false)
+            .with_decorations(false)
+            .with_always_on_top(true)
+            .with_visible_on_all_workspaces(true)
+            // It must not take the keyboard from the meeting.
+            .with_focused(false)
+            .with_visible(false);
+        if let Some((at, screen)) = pointer_screen(target) {
+            let (x, _) = centred(at, screen, PILL_SIZE);
+            let y = at.1 + screen.1 - PILL_SIZE.1 - PILL_MARGIN;
+            builder = builder.with_position(LogicalPosition::new(x, y));
+        }
+        let window = builder.build(target)?;
+        paint_backdrop(&window, window.theme());
+        let webview = WebViewBuilder::new()
+            .with_html(with_fonts(PILL_PAGE))
+            .with_transparent(true)
+            .with_ipc_handler(move |request: Request<String>| on_message(request.into_body()))
+            .build(&window)?;
+        // Ordered front without activating: the app in front stays in front.
+        unsafe {
+            let ns_window = window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        }
+        Ok(Self { webview, window })
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.window.id()
+    }
+
+    /// The system changed appearance. The page follows on its own; the
+    /// window behind it does not.
+    pub fn set_theme(&self, theme: Theme) {
+        paint_backdrop(&self.window, theme);
+    }
+
+    pub fn drag(&self) {
+        let _ = self.window.drag_window();
+    }
+
+    pub fn push(&self, state: &PageState) {
+        push_state(&self.webview, state);
+    }
+
+    pub fn level(&self, level: f32) {
+        push_level(&self.webview, level);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Local, TimeZone};
+    use std::path::PathBuf;
+
+    fn note(title: &str) -> HistoryEntry {
+        HistoryEntry {
+            at: Local.with_ymd_and_hms(2026, 11, 10, 17, 5, 0).unwrap(),
+            title: title.to_string(),
+            note_path: PathBuf::from(format!("/notas/{title}.md")),
+            duration_min: 32,
+            model: None,
+        }
+    }
+
+    fn failed_job(minute: u32) -> Job {
+        let at = Local.with_ymd_and_hms(2026, 11, 10, 9, minute, 0).unwrap();
+        Job::for_recording(at, PathBuf::from("/grabaciones/mic.wav"), None, None)
+    }
+
+    fn sample_state() -> PageState {
+        PageState {
+            version: "0.5.0",
+            recording: true,
+            timer: "12:34".to_string(),
+            source: "mic + sistema".to_string(),
+            hotkey: Some("⌃⌥⌘R".to_string()),
+            mode: CaptureMode::AudioVideo.word(),
+            video_supported: true,
+            processing: None,
+            failed: vec![PageFailed::from(&failed_job(3))],
+            summary: "Resumen: local (modelo)".to_string(),
+            spend: "Gasto Gemini nov: US$0,00 · 0 resúmenes".to_string(),
+            has_key: false,
+            recordings: "1,2 GB".to_string(),
+            level: 0.25,
+            pill: false,
+            keep_days: None,
+            notes_dir: "/notas".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_state_has_the_shape_the_page_reads() {
+        let json: serde_json::Value = serde_json::from_str(&sample_state().to_json()).unwrap();
+        let keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        let mut expected = vec![
+            "version", "recording", "timer", "source", "hotkey", "mode", "video_supported", "processing",
+            "failed", "summary", "spend", "has_key", "recordings", "level", "pill", "keep_days",
+            "notes_dir",
+        ];
+        expected.sort_unstable();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, expected);
+        for key in keys {
+            assert!(PAGE.contains(&format!("s.{key}")), "the page never reads «{key}»");
+        }
+
+        assert_eq!(json["recording"], true);
+        assert_eq!(json["timer"], "12:34");
+        assert_eq!(json["mode"], "audio_video");
+        assert_eq!(json["hotkey"], "⌃⌥⌘R");
+        // Nothing in the queue is `null`, which the page reads as "no line".
+        assert!(json["processing"].is_null());
+        assert_eq!(json["failed"], serde_json::json!([{ "label": "10 nov 09:03" }]));
+        let row = note("Seguimiento semanal");
+        assert_eq!(when_es(row.at, 2026), "10 nov 17:05");
+        assert_eq!(when_es(row.at, 2027), "10 nov 17:05 2026");
+        assert_eq!(
+            serde_json::to_value(PageNote::from(&row)).unwrap(),
+            serde_json::json!({
+                "title": "Seguimiento semanal",
+                "when": when_es(row.at, Local::now().year()),
+                "minutes": 32,
+            })
+        );
+    }
+
+    #[test]
+    fn positions_map_to_the_rows_the_page_was_given() {
+        let recent = [note("primera"), note("segunda")];
+        let failed = [failed_job(1), failed_job(2)];
+
+        match UiCommand::OpenNote(1).action(&recent, &failed, &[]) {
+            Some(Action::OpenNote(path)) => assert_eq!(path, recent[1].note_path),
+            other => panic!("unexpected {other:?}"),
+        }
+        match UiCommand::Retry(0).action(&recent, &failed, &[]) {
+            Some(Action::Retry(job)) => assert_eq!(job, failed[0]),
+            other => panic!("unexpected {other:?}"),
+        }
+        // A row that went away between the push and the click.
+        assert!(UiCommand::OpenNote(2).action(&recent, &failed, &[]).is_none());
+        assert!(UiCommand::Retry(2).action(&recent, &failed, &[]).is_none());
+        assert!(UiCommand::OpenNote(0).action(&[], &[], &[]).is_none());
+        assert!(UiCommand::Retry(0).action(&[], &[], &[]).is_none());
+    }
+
+    #[test]
+    fn every_other_click_is_a_menu_action() {
+        let (recent, failed) = ([note("a")], [failed_job(1)]);
+        assert!(matches!(UiCommand::Toggle.action(&recent, &failed, &[]), Some(Action::Toggle)));
+        assert!(matches!(
+            UiCommand::SetCaptureMode(CaptureMode::AudioVideo).action(&recent, &failed, &[]),
+            Some(Action::SetCaptureMode(CaptureMode::AudioVideo))
+        ));
+        assert!(matches!(UiCommand::Quit.action(&recent, &failed, &[]), Some(Action::Quit)));
+        // These two are about the window, not the app.
+        assert!(UiCommand::Ready.action(&recent, &failed, &[]).is_none());
+        assert!(UiCommand::Close.action(&recent, &failed, &[]).is_none());
+        assert!(UiCommand::Drag.action(&recent, &failed, &[]).is_none());
+        assert!(matches!(UiCommand::Show.action(&recent, &failed, &[]), Some(Action::ShowWindow)));
+    }
+
+    #[test]
+    fn a_note_row_reveals_its_file() {
+        let recent = [note("primera"), note("segunda")];
+        match UiCommand::NoteFolder(1).action(&recent, &[], &[]) {
+            Some(Action::Reveal(path)) => assert_eq!(path, recent[1].note_path),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(UiCommand::NoteFolder(2).action(&recent, &[], &[]).is_none());
+        assert_eq!(UiCommand::parse("note_folder:1"), Some(UiCommand::NoteFolder(1)));
+        assert_eq!(UiCommand::parse("note_recording:0"), Some(UiCommand::NoteRecording(0)));
+        assert_eq!(UiCommand::parse("note_recording:x"), None);
+        assert_eq!(UiCommand::parse("show"), Some(UiCommand::Show));
+        assert_eq!(UiCommand::parse("drag"), Some(UiCommand::Drag));
+    }
+
+    #[test]
+    fn the_summary_is_the_section_under_its_heading() {
+        let text = "---\nsource: stt-md\n---\n\n# Título\n\n## Resumen\n\n- **Primer** punto.\n- Segundo.\n\n## Decisiones\n\n- Una.\n";
+        let summary = summary_of(text);
+        assert_eq!(summary, "- **Primer** punto.\n- Segundo.");
+        assert_eq!(snippet_of(&summary), "Primer punto.");
+        assert_eq!(summary_of("# Sin secciones\n\ntexto"), "");
+        assert_eq!(snippet_of(""), "");
+    }
+
+    #[test]
+    fn a_row_carries_what_the_disk_knows() {
+        let dir = std::env::temp_dir().join(format!("stt-md-window-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut entry = note("con resumen");
+        entry.note_path = dir.join("nota.md");
+        std::fs::write(&entry.note_path, "# T\n\n## Resumen\n\nSe acordó el plan.\n\n## Personas\n").unwrap();
+
+        let bare = PageNote::with(&entry, &NoteFiles::read(&dir, &entry));
+        assert_eq!(bare.snippet, "Se acordó el plan.");
+        assert!(!bare.has_recording);
+        assert_eq!(recording_for(&dir, &entry), None);
+
+        // The microphone track, then the video once there is one.
+        let mic = dir.join("2026-11-10-170500-mic.wav");
+        std::fs::write(&mic, b"").unwrap();
+        assert_eq!(recording_for(&dir, &entry), Some(mic));
+        let video = dir.join("2026-11-10-170500.mp4");
+        std::fs::write(&video, b"").unwrap();
+        assert_eq!(recording_for(&dir, &entry), Some(video));
+        // Named a couple of seconds before the meeting's start time.
+        let mut later = entry.clone();
+        later.at = entry.at + chrono::Duration::seconds(2);
+        assert!(recording_for(&dir, &later).is_some());
+        later.at = entry.at + chrono::Duration::seconds(30);
+        assert_eq!(recording_for(&dir, &later), None);
+
+        let json = serde_json::to_value(PageNote::with(&entry, &NoteFiles::read(&dir, &entry))).unwrap();
+        assert_eq!(json["snippet"], "Se acordó el plan.");
+        assert_eq!(json["summary"], "Se acordó el plan.");
+        assert_eq!(json["has_recording"], true);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_video_moved_next_to_the_note_is_the_recording() {
+        let root = std::env::temp_dir().join(format!("stt-md-video-{}", std::process::id()));
+        let meetings = root.join("Reuniones/2026");
+        std::fs::create_dir_all(meetings.join("attachments")).unwrap();
+        let video = meetings.join("attachments/reunion.mp4");
+        std::fs::write(&video, b"").unwrap();
+        let mut entry = note("con video");
+        entry.note_path = meetings.join("nota.md");
+        std::fs::write(
+            &entry.note_path,
+            "---\nduration_min: 3\nvideo: \"Reuniones/2026/attachments/reunion.mp4\"\n---\n\n# T\n",
+        )
+        .unwrap();
+        // Nothing left in the recordings folder, as after the retention sweep.
+        let recordings = root.join("grabaciones");
+        assert_eq!(recording_for(&recordings, &entry), Some(video.clone()));
+
+        std::fs::remove_file(&video).unwrap();
+        assert_eq!(recording_for(&recordings, &entry), None);
+        assert_eq!(video_of("# sin front matter\nvideo: \"x.mp4\"\n"), None);
+        assert_eq!(video_of("---\nvideo: \"a \\\"b\\\".mp4\"\n---\n").as_deref(), Some("a \"b\".mp4"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_lists_cover_every_note_and_recording() {
+        let root = std::env::temp_dir().join(format!("stt-md-lists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (notes, recordings) = (root.join("notas"), root.join("grabaciones"));
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::create_dir_all(&recordings).unwrap();
+        let front = |day: u32, audio: &str| {
+            format!(
+                "---\ndate: 2025-02-{day:02}\ntime: 10:00\ntitle: \"Reunión {day}\"\nduration_min: 20\n\
+                 audio: {audio}\nsource: stt-md\n---\n\n## Resumen\n\nPunto {day}.\n"
+            )
+        };
+        // More notes than the menu ever shows, none of them in the history.
+        for day in 1..=12 {
+            std::fs::write(notes.join(format!("{day}.md")), front(day, &format!("2025-02-{day:02}-095958-mic.wav"))).unwrap();
+        }
+        std::fs::write(recordings.join("2025-02-12-095958-mic.wav"), b"").unwrap();
+        std::fs::write(recordings.join("2025-02-12-095958-sys.wav"), b"").unwrap();
+        std::fs::write(recordings.join("2025-03-01-080000.mp4"), vec![0u8; 2_500_000]).unwrap();
+
+        let library = Library::load(&root.join("history.jsonl"), &notes, &recordings);
+        assert_eq!(library.notes.len(), 12);
+        assert_eq!(library.notes[0].title, "Reunión 12");
+        assert_eq!(library.notes[11].title, "Reunión 1");
+        assert_eq!(
+            library.recordings,
+            vec![
+                RecordingRow { file: recordings.join("2025-03-01-080000.mp4"), note: None },
+                RecordingRow {
+                    file: recordings.join("2025-02-12-095958-mic.wav"),
+                    note: Some(notes.join("12.md")),
+                },
+            ]
+        );
+
+        let when = |month, day, hour, minute| {
+            when_es(Local.with_ymd_and_hms(2025, month, day, hour, minute, 0).unwrap(), Local::now().year())
+        };
+        let json: serde_json::Value = serde_json::from_str(&library.json).unwrap();
+        assert_eq!(json["notes"].as_array().unwrap().len(), 12);
+        assert_eq!(json["notes"][0]["snippet"], "Punto 12.");
+        assert_eq!(json["notes"][0]["has_recording"], true);
+        assert!(json["notes"][1].get("has_recording").is_none());
+        assert_eq!(
+            json["recordings"],
+            serde_json::json!([
+                { "when": when(3, 1, 8, 0), "duration": "", "size": "2,5 MB", "video": true },
+                { "when": when(2, 12, 9, 59), "duration": "", "size": "0,0 MB", "video": false, "note": "Reunión 12" },
+            ])
+        );
+        for key in ["when", "duration", "size", "video", "note"] {
+            assert!(PAGE.contains(&format!("r.{key}")), "the page never reads «{key}» of a recording");
+        }
+
+        match UiCommand::Recording(1).action(&[], &[], &library.recordings) {
+            Some(Action::Reveal(path)) => assert_eq!(path, recordings.join("2025-02-12-095958-mic.wav")),
+            other => panic!("unexpected {other:?}"),
+        }
+        match UiCommand::RecordingNote(1).action(&[], &[], &library.recordings) {
+            Some(Action::OpenNote(path)) => assert_eq!(path, notes.join("12.md")),
+            other => panic!("unexpected {other:?}"),
+        }
+        // A recording without a note, and a row that is gone.
+        assert!(UiCommand::RecordingNote(0).action(&[], &[], &library.recordings).is_none());
+        assert!(UiCommand::Recording(2).action(&[], &[], &library.recordings).is_none());
+        assert_eq!(UiCommand::parse("recording:4"), Some(UiCommand::Recording(4)));
+        assert_eq!(UiCommand::parse("recording_note:0"), Some(UiCommand::RecordingNote(0)));
+        assert_eq!(UiCommand::parse("recording"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn durations_and_sizes_read_as_the_menu_writes_them() {
+        assert_eq!(duration_es(45), "45 s");
+        assert_eq!(duration_es(60 * 41 + 30), "41 min");
+        assert_eq!(duration_es(3600 + 5 * 60), "1 h 05 min");
+        assert_eq!(size_es(12_340_000), "12,3 MB");
+        assert_eq!(size_es(1_250_000_000), "1,2 GB");
+    }
+
+    /// The roles a page defines, light or dark, with `var(--x)` followed down
+    /// to the colour of the palette.
+    fn tokens(page: &str, dark: bool) -> std::collections::HashMap<String, (u8, u8, u8)> {
+        let (light, rest) = page.split_once("@media (prefers-color-scheme:dark)").unwrap();
+        let rest = &rest[..rest.find("}\n}").or_else(|| rest.find("}\n")).unwrap()];
+        let mut raw = std::collections::HashMap::new();
+        let blocks = if dark { vec![light, rest] } else { vec![light] };
+        for block in blocks {
+            for declaration in block.split(['{', ';', '}', '\n']) {
+                if let Some((name, value)) = declaration.trim().split_once(':') {
+                    if let Some(name) = name.trim().strip_prefix("--") {
+                        raw.insert(name.to_string(), value.trim().to_string());
+                    }
+                }
+            }
+        }
+        let resolve = |value: &String| {
+            let mut value = value;
+            loop {
+                if let Some(name) = value.strip_prefix("var(--").and_then(|v| v.strip_suffix(')')) {
+                    value = raw.get(name)?;
+                    continue;
+                }
+                let hex = value.strip_prefix('#').filter(|h| h.len() == 6)?;
+                let part = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+                return Some((part(0)?, part(2)?, part(4)?));
+            }
+        };
+        raw.iter().filter_map(|(name, value)| Some((name.clone(), resolve(value)?))).collect()
+    }
+
+    /// WCAG 2 contrast ratio.
+    fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+        let luminance = |(r, g, b): (u8, u8, u8)| {
+            let linear = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn the_dark_theme_is_the_palette_turned_over_and_readable() {
+        assert!((contrast((0, 0, 0), (255, 255, 255)) - 21.0).abs() < 0.01);
+        let dark = tokens(PAGE, true);
+        for text in ["texto", "texto2", "texto3"] {
+            for surface in ["fondo", "lateral", "realce"] {
+                let ratio = contrast(dark[text], dark[surface]);
+                assert!(ratio >= 4.5, "--{text} on --{surface} is {ratio:.2}:1");
+            }
+        }
+        // The primary button: the page colour written on the text colour.
+        assert_eq!((dark["texto"], dark["fondo"]), (CAL, GRAFITO));
+        // Not text: the dot and the separators only have to be told apart.
+        assert_eq!(dark["punto"], (0x7C, 0x8A, 0x8F));
+        assert!(contrast(dark["punto"], dark["fondo"]) >= 3.0);
+        for surface in ["fondo", "lateral", "realce"] {
+            assert!(contrast(dark["linea"], dark[surface]) > 1.1);
+        }
+
+        // What the native windows are painted with is what the pages draw.
+        for page in [PAGE, PILL_PAGE] {
+            assert_eq!(tokens(page, false)["fondo"], backdrop(Theme::Light));
+            assert_eq!(tokens(page, true)["fondo"], backdrop(Theme::Dark));
+            assert_eq!(tokens(page, true)["texto"], CAL);
+            assert!(page.contains("color-scheme:light dark"));
+        }
+        // Nothing in the rules is tied to one appearance.
+        let rules = PAGE.split_once("*{box-sizing").unwrap().1.split_once("</style>").unwrap().0;
+        for fixed in ["cal", "bruma", "piedra", "liquen", "niebla", "ceniza", "grafito"] {
+            assert!(!rules.contains(&format!("var(--{fixed})")), "a rule uses --{fixed} directly");
+        }
+    }
+
+    #[test]
+    fn the_pages_carry_their_fonts() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xFB, 0xFF, 0xFE]), "+//+");
+        for page in [PAGE, PILL_PAGE] {
+            assert_eq!(page.matches(FONTS_SLOT).count(), 1);
+            let page = with_fonts(page);
+            assert!(!page.contains(FONTS_SLOT));
+            assert!(page.contains("font-family:'Inter Tight';font-weight:400 500"));
+            assert!(page.contains("font-family:'Geist Mono';font-weight:400"));
+        }
+        // WOFF2, not the full TTF: the page is parsed every time a window opens.
+        for font in [INTER_TIGHT, GEIST_MONO] {
+            assert_eq!(&font[..4], b"wOF2");
+            assert!(font.len() < 100_000);
+        }
+    }
+
+    #[test]
+    fn the_window_opens_in_the_middle_of_its_screen() {
+        assert_eq!(centred((0.0, 0.0), (1512.0, 982.0), (860.0, 600.0)), (326.0, 191.0));
+        // A second screen to the left of the main one.
+        assert_eq!(centred((-1920.0, 0.0), (1920.0, 1080.0), (860.0, 600.0)), (-1390.0, 240.0));
+        // A screen smaller than the window: its corner, never off it.
+        assert_eq!(centred((0.0, 0.0), (800.0, 500.0), (860.0, 600.0)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_saved_size_is_read_back() {
+        assert_eq!(parse_size("900 640\n"), Some((900.0, 640.0)));
+        assert_eq!(parse_size("100 100"), Some(MIN_SIZE));
+        assert_eq!(parse_size("900"), None);
+        assert_eq!(parse_size("ancho alto"), None);
+        assert_eq!(parse_size("NaN 600"), None);
+    }
+
+    #[test]
+    fn page_messages_become_commands() {
+        assert_eq!(UiCommand::parse("ready"), Some(UiCommand::Ready));
+        assert_eq!(UiCommand::parse("toggle\n"), Some(UiCommand::Toggle));
+        assert_eq!(
+            UiCommand::parse("mode:audio_video"),
+            Some(UiCommand::SetCaptureMode(CaptureMode::AudioVideo))
+        );
+        assert_eq!(UiCommand::parse("mode:audio"), Some(UiCommand::SetCaptureMode(CaptureMode::Audio)));
+        assert_eq!(UiCommand::parse("note:3"), Some(UiCommand::OpenNote(3)));
+        assert_eq!(UiCommand::parse("retry:0"), Some(UiCommand::Retry(0)));
+        assert_eq!(UiCommand::parse("close"), Some(UiCommand::Close));
+    }
+
+    #[test]
+    fn anything_else_is_ignored() {
+        assert_eq!(UiCommand::parse("note:-1"), None);
+        assert_eq!(UiCommand::parse("note"), None);
+        assert_eq!(UiCommand::parse("toggle:1"), None);
+        assert_eq!(UiCommand::parse("mode:pantalla-completa"), None);
+        assert_eq!(UiCommand::parse("rm -rf /"), None);
+        assert_eq!(UiCommand::parse(""), None);
+    }
+
+    #[test]
+    fn the_page_answers_with_words_the_parser_knows() {
+        for word in [
+            "ready", "toggle", "notes_folder", "config", "log", "recordings", "key", "remove_key", "close",
+            "quit", "drag",
+            "note:", "note_folder:", "note_recording:", "recording:", "recording_note:", "retry:",
+        ] {
+            // Sent from a script, or named by the button that sends it.
+            // An indexed message is put together from its name and the row.
+            let sent = PAGE.contains(&format!("'{word}'"))
+                || PAGE.contains(&format!("'{}'", word.trim_end_matches(':')))
+                || PAGE.contains(&format!("data-send=\"{word}\""));
+            assert!(sent, "the page never sends «{word}»");
+            let message = if word.ends_with(':') { format!("{word}0") } else { word.to_string() };
+            assert!(UiCommand::parse(&message).is_some(), "«{word}» does not parse");
+        }
+    }
+}

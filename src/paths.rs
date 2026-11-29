@@ -50,6 +50,11 @@ pub fn capture_mode_file() -> PathBuf {
     app_support_dir().join("capture_mode")
 }
 
+/// The size the app window was last left at.
+pub fn window_size_file() -> PathBuf {
+    app_support_dir().join("window_size")
+}
+
 pub fn socket_path() -> PathBuf {
     app_support_dir().join("stt-md.sock")
 }

@@ -19,9 +19,12 @@ const TITLE_CHARS: usize = 46;
 /// What a click on the menu asks for.
 #[derive(Debug, Clone)]
 pub enum Action {
+    ShowWindow,
     Toggle,
     SetCaptureMode(CaptureMode),
     OpenNote(PathBuf),
+    /// Show a file in Finder. Only the window asks for it.
+    Reveal(PathBuf),
     Retry(Job),
     ShowNotesFolder,
     EditConfig,
@@ -37,6 +40,7 @@ pub struct AppMenu {
     pub status: MenuItem,
     pub toggle: MenuItem,
     capture: Submenu,
+    open_window: MenuItem,
     audio_only: CheckMenuItem,
     audio_video: CheckMenuItem,
     pub last_note: MenuItem,
@@ -74,6 +78,7 @@ impl AppMenu {
             status: MenuItem::new("Listo para grabar", false, None),
             toggle: MenuItem::new("Empezar reunión", true, accelerator),
             capture: Submenu::new("", true),
+            open_window: MenuItem::new("Abrir ventana de stt-md", true, None),
             audio_only: CheckMenuItem::new("Solo audio", true, false, None),
             audio_video: CheckMenuItem::new(video_label, video_supported, false, None),
             last_note: MenuItem::new("Abrir última nota", false, None),
@@ -127,6 +132,7 @@ impl AppMenu {
         }
         items.extend_from_slice(&[
             &self.separators[1],
+            &self.open_window,
             &self.summary,
             &self.settings,
             &self.separators[2],
@@ -149,6 +155,7 @@ impl AppMenu {
     pub fn action_for(&self, id: &MenuId) -> Option<Action> {
         let fixed = [
             (&self.toggle, Action::Toggle),
+            (&self.open_window, Action::ShowWindow),
             (&self.notes_folder, Action::ShowNotesFolder),
             (&self.edit_config, Action::EditConfig),
             (&self.open_log, Action::OpenLog),
