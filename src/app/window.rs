@@ -14,7 +14,7 @@ use serde::Serialize;
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoopWindowTarget;
 use tao::platform::macos::{WindowBuilderExtMacOS, WindowExtMacOS};
-use tao::window::{Window, WindowBuilder, WindowId};
+use tao::window::{Theme, Window, WindowBuilder, WindowId};
 use wry::http::Request;
 use wry::{WebView, WebViewBuilder};
 
@@ -36,7 +36,6 @@ const FONTS_SLOT: &str = "/*fonts*/";
 // pages use.
 const INTER_TIGHT: &[u8] = include_bytes!("../../assets/fonts/InterTight.woff2");
 const GEIST_MONO: &[u8] = include_bytes!("../../assets/fonts/GeistMono.woff2");
-const GRAFITO: (u8, u8, u8, u8) = (0x1D, 0x1F, 0x22, 0xFF);
 const DEFAULT_SIZE: (f64, f64) = (860.0, 600.0);
 const MIN_SIZE: (f64, f64) = (720.0, 480.0);
 const PILL_SIZE: (f64, f64) = (232.0, 44.0);
@@ -46,7 +45,10 @@ const SUMMARY_CHARS: usize = 1500;
 const SNIPPET_CHARS: usize = 160;
 /// How long starting the capture may take before the meeting is timestamped.
 const RECORDING_LEAD_SECS: i64 = 5;
-const CAL: (u8, u8, u8, u8) = (0xFA, 0xFA, 0xF8, 0xFF);
+// What the pages call `--fondo`, light and dark. The native windows are
+// painted with it so nothing else shows before the page has drawn.
+const CAL: (u8, u8, u8) = (0xFA, 0xFA, 0xF8);
+const GRAFITO: (u8, u8, u8) = (0x1D, 0x1F, 0x22);
 
 /// What a click in the window asks for. Notes and failed meetings travel as
 /// their position in the list the page was last given.
@@ -454,6 +456,13 @@ fn parse_size(text: &str) -> Option<(f64, f64)> {
     (w.is_finite() && h.is_finite()).then(|| (w.max(MIN_SIZE.0), h.max(MIN_SIZE.1)))
 }
 
+fn backdrop(theme: Theme) -> (u8, u8, u8) {
+    match theme {
+        Theme::Dark => GRAFITO,
+        _ => CAL,
+    }
+}
+
 /// Position and size in points of the screen the pointer is on, falling back
 /// to the main one.
 fn pointer_screen(target: &EventLoopWindowTarget<()>) -> Option<((f64, f64), (f64, f64))> {
@@ -484,6 +493,24 @@ fn activate_app() {
             let _: () = msg_send![app, activate];
         }
         let _: () = msg_send![app, activateIgnoringOtherApps: true];
+    }
+}
+
+/// Paints the window behind its page. Straight to AppKit: tao 0.30 passes
+/// the 0–255 components to `NSColor` unscaled, which comes out white.
+fn paint_backdrop(window: &Window, theme: Theme) {
+    let (r, g, b) = backdrop(theme);
+    let part = |c: u8| f64::from(c) / 255.0;
+    unsafe {
+        let color: *mut AnyObject = msg_send![
+            class!(NSColor),
+            colorWithSRGBRed: part(r),
+            green: part(g),
+            blue: part(b),
+            alpha: 1.0f64
+        ];
+        let ns_window = window.ns_window() as *mut AnyObject;
+        let _: () = msg_send![ns_window, setBackgroundColor: color];
     }
 }
 
@@ -524,9 +551,12 @@ impl AppWindow {
             builder = builder.with_position(LogicalPosition::new(x, y));
         }
         let window = builder.build(target)?;
+        paint_backdrop(&window, window.theme());
         let webview = WebViewBuilder::new()
             .with_html(with_fonts(PAGE))
-            .with_background_color(CAL)
+            // The web view would otherwise be white until the page draws,
+            // which flashes when the system is in dark mode.
+            .with_transparent(true)
             .with_ipc_handler(move |request: Request<String>| on_message(request.into_body()))
             .build(&window)?;
         Ok(Self { webview, window })
@@ -534,6 +564,12 @@ impl AppWindow {
 
     pub fn id(&self) -> WindowId {
         self.window.id()
+    }
+
+    /// The system changed appearance. The page follows on its own; the
+    /// window behind it does not.
+    pub fn set_theme(&self, theme: Theme) {
+        paint_backdrop(&self.window, theme);
     }
 
     /// Puts the window on screen, in front and key, and the app with it.
@@ -673,9 +709,10 @@ impl Pill {
             builder = builder.with_position(LogicalPosition::new(x, y));
         }
         let window = builder.build(target)?;
+        paint_backdrop(&window, window.theme());
         let webview = WebViewBuilder::new()
             .with_html(with_fonts(PILL_PAGE))
-            .with_background_color(GRAFITO)
+            .with_transparent(true)
             .with_ipc_handler(move |request: Request<String>| on_message(request.into_body()))
             .build(&window)?;
         // Ordered front without activating: the app in front stays in front.
@@ -688,6 +725,12 @@ impl Pill {
 
     pub fn id(&self) -> WindowId {
         self.window.id()
+    }
+
+    /// The system changed appearance. The page follows on its own; the
+    /// window behind it does not.
+    pub fn set_theme(&self, theme: Theme) {
+        paint_backdrop(&self.window, theme);
     }
 
     pub fn drag(&self) {
@@ -982,6 +1025,83 @@ mod tests {
         assert_eq!(duration_es(3600 + 5 * 60), "1 h 05 min");
         assert_eq!(size_es(12_340_000), "12,3 MB");
         assert_eq!(size_es(1_250_000_000), "1,2 GB");
+    }
+
+    /// The roles a page defines, light or dark, with `var(--x)` followed down
+    /// to the colour of the palette.
+    fn tokens(page: &str, dark: bool) -> std::collections::HashMap<String, (u8, u8, u8)> {
+        let (light, rest) = page.split_once("@media (prefers-color-scheme:dark)").unwrap();
+        let rest = &rest[..rest.find("}\n}").or_else(|| rest.find("}\n")).unwrap()];
+        let mut raw = std::collections::HashMap::new();
+        let blocks = if dark { vec![light, rest] } else { vec![light] };
+        for block in blocks {
+            for declaration in block.split(['{', ';', '}', '\n']) {
+                if let Some((name, value)) = declaration.trim().split_once(':') {
+                    if let Some(name) = name.trim().strip_prefix("--") {
+                        raw.insert(name.to_string(), value.trim().to_string());
+                    }
+                }
+            }
+        }
+        let resolve = |value: &String| {
+            let mut value = value;
+            loop {
+                if let Some(name) = value.strip_prefix("var(--").and_then(|v| v.strip_suffix(')')) {
+                    value = raw.get(name)?;
+                    continue;
+                }
+                let hex = value.strip_prefix('#').filter(|h| h.len() == 6)?;
+                let part = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+                return Some((part(0)?, part(2)?, part(4)?));
+            }
+        };
+        raw.iter().filter_map(|(name, value)| Some((name.clone(), resolve(value)?))).collect()
+    }
+
+    /// WCAG 2 contrast ratio.
+    fn contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+        let luminance = |(r, g, b): (u8, u8, u8)| {
+            let linear = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn the_dark_theme_is_the_palette_turned_over_and_readable() {
+        assert!((contrast((0, 0, 0), (255, 255, 255)) - 21.0).abs() < 0.01);
+        let dark = tokens(PAGE, true);
+        for text in ["texto", "texto2", "texto3"] {
+            for surface in ["fondo", "lateral", "realce"] {
+                let ratio = contrast(dark[text], dark[surface]);
+                assert!(ratio >= 4.5, "--{text} on --{surface} is {ratio:.2}:1");
+            }
+        }
+        // The primary button: the page colour written on the text colour.
+        assert_eq!((dark["texto"], dark["fondo"]), (CAL, GRAFITO));
+        // Not text: the dot and the separators only have to be told apart.
+        assert_eq!(dark["punto"], (0x7C, 0x8A, 0x8F));
+        assert!(contrast(dark["punto"], dark["fondo"]) >= 3.0);
+        for surface in ["fondo", "lateral", "realce"] {
+            assert!(contrast(dark["linea"], dark[surface]) > 1.1);
+        }
+
+        // What the native windows are painted with is what the pages draw.
+        for page in [PAGE, PILL_PAGE] {
+            assert_eq!(tokens(page, false)["fondo"], backdrop(Theme::Light));
+            assert_eq!(tokens(page, true)["fondo"], backdrop(Theme::Dark));
+            assert_eq!(tokens(page, true)["texto"], CAL);
+            assert!(page.contains("color-scheme:light dark"));
+        }
+        // Nothing in the rules is tied to one appearance.
+        let rules = PAGE.split_once("*{box-sizing").unwrap().1.split_once("</style>").unwrap().0;
+        for fixed in ["cal", "bruma", "piedra", "liquen", "niebla", "ceniza", "grafito"] {
+            assert!(!rules.contains(&format!("var(--{fixed})")), "a rule uses --{fixed} directly");
+        }
     }
 
     #[test]

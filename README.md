@@ -63,6 +63,8 @@ Con `recording_pill = true` en `config.toml`, mientras se graba con la ventana c
 
 La ventana usa la paleta ZUPAL (Cal, Bruma, Piedra, Liquen, Niebla, Ceniza, Grafito) y son dos páginas HTML (`src/app/ui/index.html` y `pill.html`) dentro del WebKit del sistema. Inter Tight y Geist Mono van dentro de la app (`assets/fonts`, recortadas al alfabeto latino), así que se ve igual en un Mac que no las tiene instaladas.
 
+La ventana y la píldora siguen la apariencia de macOS y cambian en vivo con ella. El tema oscuro es la misma paleta invertida: fondo Grafito, texto Cal, superficies y líneas derivadas de Grafito, y el botón principal en Cal con texto Grafito.
+
 ### El ícono
 
 El ícono nuevo es un anillo de una sola línea con una onda que se convierte en líneas de texto y el punto Niebla, sobre una ficha Cal. El original es `assets/icon.svg`; `AppIcon.icns`, `icon.png` e `icon-256.png` salen de él. El glifo de la menubar es `assets/tray.svg` (`tray.png`, 36 px), cargado como imagen plantilla para que macOS lo pinte según el tema.

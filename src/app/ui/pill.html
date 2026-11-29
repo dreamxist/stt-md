@@ -7,19 +7,24 @@
 /*fonts*/
 :root{
   --cal:#FAFAF8; --piedra:#E3E1DB; --liquen:#9AA39C; --niebla:#7C8A8F; --ceniza:#5E6368; --grafito:#1D1F22;
+  color-scheme:light dark;
+  --fondo:var(--cal); --linea:var(--piedra); --texto:var(--grafito);
   --mono:'Geist Mono',ui-monospace,'SF Mono',Menlo,monospace;
 }
+@media (prefers-color-scheme:dark){
+  :root{--fondo:var(--grafito); --linea:#383C41; --texto:var(--cal)}
+}
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{height:100%;overflow:hidden;background:var(--grafito);color:var(--cal);user-select:none;-webkit-user-select:none;cursor:default}
-body{display:flex;align-items:center;gap:10px;padding:0 8px 0 14px}
-.punto{width:8px;height:8px;border-radius:50%;background:var(--cal);animation:pulso 1.4s ease-in-out infinite;flex:none}
+html,body{height:100%;overflow:hidden;background:var(--fondo);color:var(--texto);user-select:none;-webkit-user-select:none;cursor:default}
+body{border:1px solid var(--linea);display:flex;align-items:center;gap:10px;padding:0 8px 0 14px}
+.punto{width:8px;height:8px;border-radius:50%;background:var(--texto);animation:pulso 1.4s ease-in-out infinite;flex:none}
 @keyframes pulso{50%{opacity:.25}}
 #reloj{font:400 13px var(--mono);font-variant-numeric:tabular-nums;min-width:44px}
 #onda{flex:1;display:flex;align-items:center;justify-content:center;gap:2px;height:24px}
-#onda i{width:2px;height:2px;border-radius:1px;background:var(--liquen);transition:height .1s linear}
-button{flex:none;width:28px;height:28px;border-radius:50%;border:0;background:var(--cal);display:flex;align-items:center;justify-content:center;cursor:default}
-button:hover{background:var(--piedra)}
-button span{width:10px;height:10px;border-radius:2px;background:var(--grafito)}
+#onda i{width:2px;height:2px;border-radius:1px;background:var(--niebla);transition:height .1s linear}
+button{flex:none;width:28px;height:28px;border-radius:50%;border:0;background:var(--texto);display:flex;align-items:center;justify-content:center;cursor:default}
+button:hover{opacity:.85}
+button span{width:10px;height:10px;border-radius:2px;background:var(--fondo)}
 </style>
 </head>
 <body title="Doble clic: abrir la ventana">

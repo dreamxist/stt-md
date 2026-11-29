@@ -53,7 +53,7 @@ libc = "0.2.189"
 global-hotkey = "0.10"
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVAsset", "AVAssetExportSession", "AVAssetTrack", "AVComposition", "AVCompositionTrack", "AVMediaFormat", "AVAssetTrackSegment", "objc2-core-media"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime", "CMTimeRange", "CMBase"] }
-wry = "0.53"
+wry = { version = "0.53", features = ["transparent"] }
 
 [profile.release]
 opt-level = 3

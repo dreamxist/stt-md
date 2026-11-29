@@ -23,7 +23,7 @@ use parking_lot::{Mutex, RwLock};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS};
-use tao::window::WindowId;
+use tao::window::{Theme, WindowId};
 use tray_icon::menu::{MenuEvent, MenuId};
 use tray_icon::TrayIcon;
 
@@ -551,6 +551,14 @@ fn run() -> anyhow::Result<()> {
                 app.close_requested(window_id);
                 return;
             }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::ThemeChanged(theme),
+                ..
+            } => {
+                app.theme_changed(window_id, theme);
+                return;
+            }
             // The app was opened again while running: Spotlight, Finder or a
             // click on its Dock icon. macOS hands that to the running copy
             // instead of starting a second one.
@@ -883,6 +891,15 @@ impl App {
         }
         if self.pill.as_ref().is_some_and(|p| p.id() == id) {
             self.pill = None;
+        }
+    }
+
+    fn theme_changed(&self, id: WindowId, theme: Theme) {
+        if let Some(window) = self.window.as_ref().filter(|w| w.id() == id) {
+            window.set_theme(theme);
+        }
+        if let Some(pill) = self.pill.as_ref().filter(|p| p.id() == id) {
+            pill.set_theme(theme);
         }
     }
 
