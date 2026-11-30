@@ -83,7 +83,11 @@ Por defecto es la tecla **⌘ derecha, sola**:
 - **Esc** cancela y descarta lo dicho.
 - ⌘ derecha junto con otra tecla (⌘C, ⌘Tab, ⌘ + clic) sigue siendo un atajo normal y no dicta nada. La ⌘ izquierda nunca dicta.
 
-Mientras escucha aparece una píldora flotante con el reloj y el nivel del micrófono; al soltar dice «transcribiendo…», luego «puliendo…», y se va cuando el texto está pegado. No recibe clics ni toma el foco, así que el cursor se queda en la app donde se va a pegar.
+Al bajar la tecla aparece una cápsula flotante y suena el aviso, sin esperar. Cuelga arriba al centro de la pantalla que tiene el teclado, justo bajo el notch o la barra de menús, pequeña (unos 170 × 34 pt): una cápsula ovalada, Cal en modo claro y Grafito en oscuro, con borde fino y sombra suave. Mientras escucha muestra la voz como barras que se mueven con ella y el reloj (la altura de las barras se ajusta sola al micrófono y a la voz: el ruido de la sala queda plano y una voz normal llena casi toda la altura; es solo para la vista, el audio grabado no se toca); al soltar dice «transcribiendo…», luego «puliendo…», y se desvanece cuando el texto está pegado. No recibe clics ni toma el foco, así que el cursor se queda en la app donde se va a pegar.
+
+- Si la tecla resulta ser parte de un atajo (⌘C, ⌘ + clic), la cápsula se va al instante y sin sonido de cierre; el aviso de inicio ya sonó. Quien use mucho la ⌘ derecha para atajos puede retrasar cápsula y sonido con `announce_ms` (por ejemplo 220) y no verlos en un atajo normal.
+- Con **«Ver lo dictado mientras se pule»** (sección «Dictado», o `show_raw_in_pill = true`) la cápsula crece y muestra la transcripción apenas está lista, mientras el modelo de lenguaje la limpia. Se sigue pegando solo el texto pulido.
+- El modelo de voz se carga al abrir la app (`preload_model`), para que el primer dictado no lo espere; sigue soltándose tras `unload_after_min` sin dictar, y entonces se vuelve a cargar mientras se habla.
 
 Un dictado olvidado se corta solo a los 10 minutos (`max_secs`).
 
@@ -102,7 +106,7 @@ Cada dictado queda en el historial (`dictation/history.jsonl` en la carpeta de d
 Cada dictado deja en `stt-md.log` una línea `clave=valor` con sus tiempos (`grep "dictation timing" stt-md.log`):
 
 ```
-[stt-md] dictation timing: record=31.20s transcribe=1.84s polish=1.21s paste=0.03s total=3.10s tail_audio=9.3s tail_decode=1.80s early_pieces=1 model_load=0.00s whisper=ggml-large-v3-turbo-q5_0.bin llm=gemini-3.8-flash thinking=low reasoned=true mode=super result=pasted app=Slack
+[stt-md] dictation timing: record=31.20s transcribe=1.84s polish=1.21s paste=0.03s total=3.10s peak_level=0.0612 tail_audio=9.3s tail_decode=1.80s early_pieces=1 model_load=0.00s whisper=ggml-large-v3-turbo-q5_0.bin llm=gemini-3.8-flash thinking=low reasoned=true mode=super result=pasted app=Slack
 ```
 
 - `record`: cuánto estuvo abierto el micrófono.
@@ -110,7 +114,21 @@ Cada dictado deja en `stt-md.log` una línea `clave=valor` con sus tiempos (`gre
 - `polish`: lo que tardó el modelo de lenguaje (0 en modo `voz`).
 - `paste`: escribir el portapapeles y enviar ⌘V.
 - `total`: desde que se suelta la tecla hasta que ⌘V sale.
+- `peak_level`: lo más fuerte que oyó el micrófono (RMS, de 0 a 1). Cerca de 0 significa que no oyó nada, se haya dicho lo que se haya dicho; una voz normal anda entre 0,01 y 0,2.
 - `tail_audio` / `tail_decode`: los segundos de audio que quedaban por transcribir al soltar y lo que tardaron; `early_pieces`: trozos transcritos mientras se hablaba; `model_load`: carga del modelo, si hizo falta.
+
+El arranque y la cápsula dejan sus propias líneas (`grep "dictation start\|dictation sound\|dictation pill" stt-md.log`):
+
+```
+[stt-md] dictation start: key_to_pill=4ms
+[stt-md] dictation sound: key_to_sound=22ms
+[stt-md] dictation start: mic_open=38ms key_to_listening=44ms
+[stt-md] dictation pill: levels_sent=612
+[stt-md] dictation pill: levels_received=612 frames_drawn=608
+```
+
+- `key_to_pill` / `key_to_sound`: desde que baja la tecla hasta que se pidió mostrar la cápsula y hasta que el sonido empezó (el sonido va en su propio hilo, para no retrasar el micrófono). `mic_open`: lo que tardó en abrirse el micrófono.
+- `levels_sent`: niveles que la app le mandó a la cápsula (uno por cuadro, unos 60 por segundo como máximo). `levels_received` y `frames_drawn` los cuenta la propia cápsula: si la app manda y la cápsula no recibe o no dibuja, el problema está en la vista web; si `levels_sent` es bajo, el reloj de la app se está frenando.
 
 ### Configuración
 
@@ -132,6 +150,9 @@ selected_text_context = false
 restore_clipboard_ms = 400   # cuánto se espera tras ⌘V antes de devolver el portapapeles
 max_secs = 600
 sounds = true
+announce_ms = 0              # cuánto esperan la cápsula y el sonido tras bajar la tecla
+preload_model = true         # cargar el modelo de voz al abrir la app
+show_raw_in_pill = false     # ver la transcripción en la cápsula mientras se pule
 vocabulary = ["Zorzal", "ñandú-cli"]
 
 [[dictation.replacements]]

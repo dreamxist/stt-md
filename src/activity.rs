@@ -25,6 +25,20 @@ impl KeepAwake {
     }
 }
 
+impl KeepAwake {
+    /// For a dictation: the floating recorder is redrawn many times a
+    /// second from this app's timers, which App Nap would stretch to
+    /// seconds while another app is in front. Unlike [`KeepAwake::begin`]
+    /// this does not hold the Mac awake; a dictation is over in seconds.
+    pub fn responsive(reason: &str) -> Self {
+        let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep | NSActivityOptions::LatencyCritical,
+            &NSString::from_str(reason),
+        );
+        Self { token }
+    }
+}
+
 impl Drop for KeepAwake {
     fn drop(&mut self) {
         // SAFETY: `token` is what `beginActivityWithOptions:reason:` returned.
@@ -42,5 +56,6 @@ mod tests {
         let second = KeepAwake::begin("test, nested");
         drop(first);
         drop(second);
+        drop(KeepAwake::responsive("test, dictation"));
     }
 }

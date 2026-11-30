@@ -32,6 +32,13 @@ use super::menu::Action;
 
 const PAGE: &str = include_str!("ui/index.html");
 const PILL_PAGE: &str = include_str!("ui/pill.html");
+const DICTATION_PAGE: &str = include_str!("ui/dictation.html");
+/// The window of the dictation recorder: clear, and larger than the
+/// capsule drawn in it, which needs room for its shadow and to grow when
+/// it shows the transcript.
+const DICTATION_PILL_SIZE: (f64, f64) = (440.0, 96.0);
+/// How long the capsule takes to fade out before its window is put away.
+pub const DICTATION_PILL_LEAVE: std::time::Duration = std::time::Duration::from_millis(200);
 /// Where the pages leave room for the fonts.
 const FONTS_SLOT: &str = "/*fonts*/";
 // Both under the SIL Open Font License, which travels with them in
@@ -101,6 +108,8 @@ pub enum UiCommand {
     DictationRemoveKey,
     /// Send a sample through the cleanup and show the answer and its time.
     DictationTest,
+    /// Show, or not, what whisper heard in the recorder while it is cleaned.
+    DictationRawPill(bool),
 }
 
 impl UiCommand {
@@ -132,6 +141,8 @@ impl UiCommand {
             ("dictation_key", None) => Self::DictationKey,
             ("dictation_remove_key", None) => Self::DictationRemoveKey,
             ("dictation_test", None) => Self::DictationTest,
+            ("dictation_raw_pill", Some("on")) => Self::DictationRawPill(true),
+            ("dictation_raw_pill", Some("off")) => Self::DictationRawPill(false),
             ("remove_key", None) => Self::RemoveKey,
             ("close", None) => Self::Close,
             ("quit", None) => Self::Quit,
@@ -170,7 +181,8 @@ impl UiCommand {
             | Self::DictationLlm(..)
             | Self::DictationKey
             | Self::DictationRemoveKey
-            | Self::DictationTest => {
+            | Self::DictationTest
+            | Self::DictationRawPill(_) => {
                 return None;
             }
             Self::Show => Action::ShowWindow,
@@ -244,6 +256,8 @@ pub struct PageDictation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_missing: Option<String>,
     pub keep_audio_days: u32,
+    /// Whether the recorder shows the transcript while it is cleaned.
+    pub raw_in_pill: bool,
     pub llm: PageDictationLlm,
 }
 
@@ -886,6 +900,196 @@ fn push_level(webview: &WebView, level: f32) {
     let _ = webview.evaluate_script(&format!("window.sttLevel && window.sttLevel({level});"));
 }
 
+/// The floating recorder of a dictation: a capsule with the voice as bars
+/// and a timer, then what is being done with it, in a word.
+///
+/// The text is about to be pasted into the app in front, so this window
+/// must never become the one with the keyboard. It is never made key, and
+/// it lets every click through to whatever is under it: a click on a
+/// window of an app is what brings that app to the front.
+pub struct DictationPill {
+    // Same order as `AppWindow`, for the same reason.
+    webview: WebView,
+    window: Window,
+}
+
+impl DictationPill {
+    /// Made hidden, ahead of the first dictation: building a web view
+    /// takes longer than the key takes to go down and up.
+    pub fn open(
+        target: &EventLoopWindowTarget<()>,
+        on_message: impl Fn(String) + 'static,
+    ) -> anyhow::Result<Self> {
+        let mut builder = WindowBuilder::new()
+            .with_title("stt-md")
+            .with_inner_size(LogicalSize::new(DICTATION_PILL_SIZE.0, DICTATION_PILL_SIZE.1))
+            .with_resizable(false)
+            .with_decorations(false)
+            // Only the capsule is drawn; the rest of the window is not there.
+            .with_transparent(true)
+            .with_always_on_top(true)
+            .with_visible_on_all_workspaces(true)
+            .with_focused(false)
+            .with_visible(false);
+        if let Some(at) = dictation_pill_position() {
+            builder = builder.with_position(at);
+        }
+        let window = builder.build(target)?;
+        // The page draws the capsule's shadow; the system's would be the
+        // window's rectangle.
+        window.set_has_shadow(false);
+        let _ = window.set_ignore_cursor_events(true);
+        let webview = WebViewBuilder::new()
+            .with_html(with_fonts(DICTATION_PAGE))
+            .with_transparent(true)
+            .with_ipc_handler(move |request: Request<String>| on_message(request.into_body()))
+            .build(&window)?;
+        Ok(Self { webview, window })
+    }
+
+    /// On screen, on the display that has the keyboard now, without
+    /// activating: the app in front stays in front. Not tao's
+    /// `set_visible`, which makes the window key.
+    pub fn show(&self) {
+        if let Some(at) = dictation_pill_position() {
+            self.window.set_outer_position(at);
+        }
+        unsafe {
+            let ns_window = self.window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        }
+    }
+
+    /// Off screen but alive, for the next dictation.
+    pub fn hide(&self) {
+        unsafe {
+            let ns_window = self.window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, orderOut: std::ptr::null::<AnyObject>()];
+        }
+    }
+
+    /// What the dictation is doing: `stage` is "escuchando" with its
+    /// timer, "transcribiendo", "puliendo" (with what whisper heard, when
+    /// it is to be shown) or "fuera" for the capsule to fade away.
+    pub fn state(&self, stage: &str, timer: &str, raw: Option<&str>) {
+        let state = dictation_pill_state(stage, timer, raw);
+        let _ = self
+            .webview
+            .evaluate_script(&format!("window.sttDictation && window.sttDictation({state});"));
+    }
+
+    pub fn level(&self, level: f32) {
+        push_level(&self.webview, level);
+    }
+}
+
+/// How much of the transcript travels to the capsule, which shows two lines.
+const PILL_RAW_CHARS: usize = 220;
+
+/// The state of the dictation recorder as its page reads it.
+fn dictation_pill_state(stage: &str, timer: &str, raw: Option<&str>) -> String {
+    let raw = raw.map(str::trim).filter(|text| !text.is_empty()).map(|text| {
+        let mut shown: String = text.chars().take(PILL_RAW_CHARS).collect();
+        if text.chars().count() > PILL_RAW_CHARS {
+            shown.push('…');
+        }
+        shown
+    });
+    serde_json::json!({ "stage": stage, "timer": timer, "raw": raw }).to_string()
+}
+
+/// "0:07", "1:05": a dictation is short, and the leading zero is noise.
+pub fn dictation_timer(secs: u64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// A screen as AppKit describes it: origin at the bottom left of the
+/// primary screen, y growing upward, in points.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScreenRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+// SAFETY: the layout and encoding of `CGRect`, which is what `NSScreen`
+// answers `frame` and `visibleFrame` with.
+unsafe impl objc2::Encode for ScreenRect {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+        "CGRect",
+        &[
+            objc2::Encoding::Struct("CGPoint", &[objc2::Encoding::Double, objc2::Encoding::Double]),
+            objc2::Encoding::Struct("CGSize", &[objc2::Encoding::Double, objc2::Encoding::Double]),
+        ],
+    );
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+// SAFETY: the layout and encoding of `NSEdgeInsets`.
+unsafe impl objc2::Encode for EdgeInsets {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct("NSEdgeInsets", &[objc2::Encoding::Double, objc2::Encoding::Double, objc2::Encoding::Double, objc2::Encoding::Double]);
+}
+
+/// How far under the menu bar, or the notch, the capsule hangs.
+const DICTATION_PILL_GAP: f64 = 6.0;
+/// How far below the top of its window the page draws the capsule.
+const DICTATION_PILL_INSET: f64 = 8.0;
+
+/// The top left corner of the recorder's window, in tao's coordinates
+/// (origin at the top left of the primary screen, y growing downward):
+/// centred on `screen`, with the capsule just under whatever takes the
+/// top of it. `safe_top` is the height of the notch's band, 0 on a screen
+/// without one; `visible` is the screen without the menu bar and the Dock.
+fn dictation_pill_origin(screen: ScreenRect, visible: ScreenRect, safe_top: f64, primary_height: f64) -> (f64, f64) {
+    let menu_bar = (screen.y + screen.height) - (visible.y + visible.height);
+    // On a notched screen the menu bar is as tall as the notch; the larger
+    // of the two is where the free part of the screen starts.
+    let taken = menu_bar.max(safe_top).max(0.0);
+    let screen_top = primary_height - (screen.y + screen.height);
+    let x = screen.x + (screen.width - DICTATION_PILL_SIZE.0) / 2.0;
+    (x, screen_top + taken + DICTATION_PILL_GAP - DICTATION_PILL_INSET)
+}
+
+/// Where the dictation recorder goes: top centre of the screen that has
+/// the keyboard, which is where the text is going, under its notch or
+/// menu bar. `None` when AppKit has no screen to offer.
+fn dictation_pill_position() -> Option<LogicalPosition<f64>> {
+    // SAFETY: plain getters on `NSScreen`, on the main thread. `mainScreen`
+    // is the screen of the window with the keyboard, `screens[0]` the one
+    // the coordinates are measured from. `safeAreaInsets` is macOS 12; it
+    // is asked for only where it exists.
+    unsafe {
+        let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen];
+        let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+        let primary: *mut AnyObject = msg_send![screens, firstObject];
+        if screen.is_null() || primary.is_null() {
+            return None;
+        }
+        let frame: ScreenRect = msg_send![screen, frame];
+        let visible: ScreenRect = msg_send![screen, visibleFrame];
+        let primary_frame: ScreenRect = msg_send![primary, frame];
+        let has_insets: bool = msg_send![screen, respondsToSelector: sel!(safeAreaInsets)];
+        let safe_top = if has_insets {
+            let insets: EdgeInsets = msg_send![screen, safeAreaInsets];
+            insets.top
+        } else {
+            0.0
+        };
+        let (x, y) = dictation_pill_origin(frame, visible, safe_top, primary_frame.height);
+        Some(LogicalPosition::new(x, y))
+    }
+}
+
 /// The floating pill: timer, level and a stop button while a meeting is
 /// being recorded and the app window is closed.
 pub struct Pill {
@@ -902,19 +1106,6 @@ impl Pill {
         on_message: impl Fn(String) + 'static,
     ) -> anyhow::Result<Self> {
         Self::build(target, PILL_MARGIN, on_message)
-    }
-
-    /// The pill of a dictation: what it is doing, and nothing to click.
-    ///
-    /// The text is about to be pasted into the app in front, so this window
-    /// must never become the one with the keyboard. It is never made key,
-    /// and it lets every click through to whatever is under it: a click on
-    /// a window of an app is what brings that app to the front.
-    pub fn open_dictation(target: &EventLoopWindowTarget<()>) -> anyhow::Result<Self> {
-        // Above the meeting pill, which may be up at the same time.
-        let pill = Self::build(target, PILL_MARGIN + PILL_SIZE.1 + 12.0, |_| {})?;
-        let _ = pill.window.set_ignore_cursor_events(true);
-        Ok(pill)
     }
 
     fn build(
@@ -971,15 +1162,6 @@ impl Pill {
             let ns_window = self.window.ns_window() as *mut AnyObject;
             let _: () = msg_send![ns_window, orderOut: std::ptr::null::<AnyObject>()];
         }
-    }
-
-    /// What the dictation is doing: "escuchando" with its timer, then
-    /// "transcribiendo" and "puliendo".
-    pub fn dictation(&self, stage: &str, timer: &str) {
-        let state = serde_json::json!({ "stage": stage, "timer": timer });
-        let _ = self
-            .webview
-            .evaluate_script(&format!("window.sttDictation && window.sttDictation({state});"));
     }
 
     pub fn id(&self) -> WindowId {
@@ -1056,6 +1238,7 @@ mod tests {
                 model: "modelo.bin".to_string(),
                 model_missing: Some("otro.bin".to_string()),
                 keep_audio_days: 7,
+                raw_in_pill: true,
                 llm: PageDictationLlm {
                     provider: "openrouter.ai".to_string(),
                     model: "maker/modelo".to_string(),
@@ -1119,7 +1302,7 @@ mod tests {
         for key in ["id", "when", "text", "raw", "mode", "app", "duration", "model", "polish", "pasted"] {
             assert!(PAGE.contains(&format!("d.{key}")), "the page never reads «{key}» of a dictation");
         }
-        for key in ["enabled", "key", "mode", "modes", "vocabulary", "replacements", "model", "model_missing", "keep_audio_days", "llm"] {
+        for key in ["enabled", "key", "mode", "modes", "vocabulary", "replacements", "model", "model_missing", "keep_audio_days", "raw_in_pill", "llm"] {
             assert!(PAGE.contains(&format!("d.{key}")), "the page never reads «{key}» of the dictation settings");
         }
         let state = serde_json::to_value(sample_state()).unwrap();
@@ -1137,6 +1320,10 @@ mod tests {
         );
         assert_eq!(UiCommand::parse("dictation_llm:openrouter|a b"), None);
         assert_eq!(UiCommand::parse("dictation_test"), Some(UiCommand::DictationTest));
+        assert_eq!(UiCommand::parse("dictation_raw_pill:on"), Some(UiCommand::DictationRawPill(true)));
+        assert_eq!(UiCommand::parse("dictation_raw_pill:off"), Some(UiCommand::DictationRawPill(false)));
+        assert_eq!(UiCommand::parse("dictation_raw_pill:tal vez"), None);
+        assert!(PAGE.contains("'dictation_raw_pill:'"));
         // Only the newest rows travel.
         let many: Vec<Dictation> = (0..DICTATION_ROWS + 5).map(|_| dictation(1, "a", "a")).collect();
         let json: serde_json::Value = serde_json::from_str(&dictations_json(&many)).unwrap();
@@ -1478,7 +1665,7 @@ mod tests {
         }
 
         // What the native windows are painted with is what the pages draw.
-        for page in [PAGE, PILL_PAGE] {
+        for page in [PAGE, PILL_PAGE, DICTATION_PAGE] {
             assert_eq!(tokens(page, false)["fondo"], backdrop(Theme::Light));
             assert_eq!(tokens(page, true)["fondo"], backdrop(Theme::Dark));
             assert_eq!(tokens(page, true)["texto"], CAL);
@@ -1492,13 +1679,76 @@ mod tests {
     }
 
     #[test]
+    fn the_dictation_recorder_is_told_its_stage_and_what_was_heard() {
+        let state = |stage, raw| -> serde_json::Value {
+            serde_json::from_str(&dictation_pill_state(stage, "0:07", raw)).unwrap()
+        };
+        assert_eq!(
+            state("escuchando", None),
+            serde_json::json!({ "stage": "escuchando", "timer": "0:07", "raw": null })
+        );
+        assert_eq!(state("puliendo", Some(" hola, ¿cómo estás? "))["raw"], "hola, ¿cómo estás?");
+        assert_eq!(state("puliendo", Some("  "))["raw"], serde_json::Value::Null);
+        // Only what fits in two lines travels, cut on a character.
+        let long = "ñ".repeat(PILL_RAW_CHARS + 50);
+        let shown = state("puliendo", Some(&long))["raw"].as_str().unwrap().to_string();
+        assert_eq!(shown.chars().count(), PILL_RAW_CHARS + 1);
+        assert!(shown.ends_with('…'));
+        // Quotes and line breaks arrive as text, not as script.
+        let odd = dictation_pill_state("puliendo", "0:01", Some("dijo \"hola\"\n</script>"));
+        assert!(serde_json::from_str::<serde_json::Value>(&odd).is_ok());
+        assert_eq!(dictation_timer(7), "0:07");
+        assert_eq!(dictation_timer(65), "1:05");
+        // The page reads what is sent, and answers with a word the app knows.
+        for key in ["stage", "timer", "raw"] {
+            assert!(DICTATION_PAGE.contains(&format!("d.{key}")), "the recorder never reads «{key}»");
+        }
+        for stage in ["escuchando", "puliendo", "fuera"] {
+            assert!(DICTATION_PAGE.contains(&format!("'{stage}'")), "the recorder does not know «{stage}»");
+        }
+        assert!(DICTATION_PAGE.contains("'meter:'"));
+        // A clear window: the page must not paint behind the capsule.
+        assert!(DICTATION_PAGE.contains("html,body{height:100%;overflow:hidden;background:transparent"));
+        // And the capsule has fully rounded ends whatever its height.
+        assert!(DICTATION_PAGE.contains("border-radius:999px"));
+    }
+
+    #[test]
+    fn the_recorder_hangs_under_the_notch_or_the_menu_bar() {
+        let rect = |x, y, width, height| ScreenRect { x, y, width, height };
+        let (w, _) = DICTATION_PILL_SIZE;
+        let under = DICTATION_PILL_GAP - DICTATION_PILL_INSET;
+        // A notched laptop screen: the notch's band is 38 points, and so
+        // is its menu bar.
+        let laptop = rect(0.0, 0.0, 1512.0, 982.0);
+        let (x, y) = dictation_pill_origin(laptop, rect(0.0, 70.0, 1512.0, 874.0), 38.0, 982.0);
+        assert_eq!((x, y), ((1512.0 - w) / 2.0, 38.0 + under));
+        // No notch: under a 25 point menu bar.
+        let plain = rect(0.0, 0.0, 1440.0, 900.0);
+        let (_, y) = dictation_pill_origin(plain, rect(0.0, 0.0, 1440.0, 875.0), 0.0, 900.0);
+        assert_eq!(y, 25.0 + under);
+        // A second screen to the right, taller, its bottom below the
+        // primary's: centred on itself, measured from the primary's top.
+        let side = rect(1512.0, -98.0, 1920.0, 1080.0);
+        let (x, y) = dictation_pill_origin(side, rect(1512.0, -98.0, 1920.0, 1055.0), 0.0, 982.0);
+        assert_eq!(x, 1512.0 + (1920.0 - w) / 2.0);
+        assert_eq!(y, 982.0 - (-98.0 + 1080.0) + 25.0 + under);
+        // A menu bar that hides itself leaves nothing taken: the top edge.
+        let (_, y) = dictation_pill_origin(plain, plain, 0.0, 900.0);
+        assert_eq!(y, under);
+        // The page draws the capsule where the window expects it, and small.
+        assert!(DICTATION_PAGE.contains(&format!("padding-top:{DICTATION_PILL_INSET}px")));
+        assert!(DICTATION_PAGE.contains("width:172px;height:34px"));
+    }
+
+    #[test]
     fn the_pages_carry_their_fonts() {
         assert_eq!(base64(b""), "");
         assert_eq!(base64(b"f"), "Zg==");
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64(&[0xFB, 0xFF, 0xFE]), "+//+");
-        for page in [PAGE, PILL_PAGE] {
+        for page in [PAGE, PILL_PAGE, DICTATION_PAGE] {
             assert_eq!(page.matches(FONTS_SLOT).count(), 1);
             let page = with_fonts(page);
             assert!(!page.contains(FONTS_SLOT));

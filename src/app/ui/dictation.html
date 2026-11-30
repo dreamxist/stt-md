@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>stt-md</title>
+<style>
+/*fonts*/
+:root{
+  --cal:#FAFAF8; --piedra:#E3E1DB; --liquen:#9AA39C; --niebla:#7C8A8F; --ceniza:#5E6368; --grafito:#1D1F22;
+  color-scheme:light dark;
+  --fondo:var(--cal); --linea:var(--piedra); --texto:var(--grafito); --texto2:var(--ceniza); --texto3:var(--niebla);
+  --sombra:rgba(29,31,34,.16); --sombra2:rgba(29,31,34,.10);
+  --sans:'Inter Tight',-apple-system,BlinkMacSystemFont,'Helvetica Neue',sans-serif;
+  --mono:'Geist Mono',ui-monospace,'SF Mono',Menlo,monospace;
+  /* A spring let go: past the mark, then back. */
+  --resorte:cubic-bezier(.3,1.45,.45,1);
+  --suave:cubic-bezier(.2,.7,.2,1);
+}
+@media (prefers-color-scheme:dark){
+  :root{--fondo:var(--grafito); --linea:#383C41; --texto:var(--cal); --texto2:var(--piedra); --texto3:var(--liquen);
+    --sombra:rgba(0,0,0,.42); --sombra2:rgba(0,0,0,.30)}
+}
+*{box-sizing:border-box;margin:0;padding:0}
+/* The window is clear and larger than the capsule, which hangs from its
+   top: the shadow is drawn here, and the capsule has room to grow
+   downward when it shows the transcript. */
+html,body{height:100%;overflow:hidden;background:transparent;user-select:none;-webkit-user-select:none;cursor:default}
+body{display:flex;align-items:flex-start;justify-content:center;padding-top:8px}
+#capsula{
+  position:relative;width:172px;height:34px;border-radius:999px;
+  background:var(--fondo);border:1px solid var(--linea);color:var(--texto);
+  box-shadow:0 6px 16px var(--sombra),0 1px 3px var(--sombra2);
+  transform-origin:50% 0;
+  transition:width .5s var(--resorte),height .5s var(--resorte),opacity .16s linear,transform .42s var(--resorte);
+}
+.fuera #capsula{opacity:0;transform:translateY(-8px) scale(.9);transition:opacity .14s linear,transform .18s var(--suave)}
+.espera #capsula{width:160px}
+.crudo #capsula{width:400px;height:56px}
+
+/* Two layers, one on top of the other; the stage decides which is seen. */
+.capa{position:absolute;inset:0;display:flex;align-items:center;transition:opacity .2s linear,transform .42s var(--resorte)}
+#oyendo{gap:11px;padding:0 15px 0 16px}
+#despues{gap:10px;padding:0 18px 0 16px;opacity:0;transform:translateY(7px) scale(.96)}
+.espera #oyendo{opacity:0;transform:translateY(-7px) scale(.96)}
+.espera #despues{opacity:1;transform:none}
+
+#onda{flex:1;display:flex;align-items:center;justify-content:space-between;height:20px}
+#onda i{width:3px;height:20px;border-radius:2px;background:var(--texto);transform:scaleY(.1);will-change:transform}
+#reloj{flex:none;font:400 11px var(--mono);font-variant-numeric:tabular-nums;color:var(--texto2);letter-spacing:.01em}
+
+/* Three dots breathing in turn: something is being worked on. */
+#puntos{flex:none;display:flex;gap:4px}
+#puntos i{width:4px;height:4px;border-radius:50%;background:var(--texto3);animation:respira 1.15s var(--suave) infinite}
+#puntos i:nth-child(2){animation-delay:.16s}
+#puntos i:nth-child(3){animation-delay:.32s}
+@keyframes respira{0%,70%,100%{opacity:.3;transform:scale(.8)} 35%{opacity:1;transform:scale(1.15)}}
+#textos{flex:1;min-width:0}
+#etapa{font:500 13px var(--sans);letter-spacing:.005em;white-space:nowrap}
+#oido{margin-top:2px;font:400 12px/1.35 var(--sans);color:var(--texto2);overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+body:not(.crudo) #oido{display:none}
+.crudo #etapa{font:400 10px var(--mono);letter-spacing:.07em;text-transform:uppercase;color:var(--texto3)}
+.crudo #despues{align-items:center;padding:0 26px 0 24px}
+
+@media (prefers-reduced-motion:reduce){
+  #capsula,.capa{transition:opacity .15s linear}
+  #puntos i{animation:none;opacity:.7}
+}
+</style>
+</head>
+<body class="fuera">
+<div id="capsula">
+  <div class="capa" id="oyendo">
+    <div id="onda" aria-hidden="true"></div>
+    <span id="reloj">0:00</span>
+  </div>
+  <div class="capa" id="despues">
+    <div id="puntos" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div id="textos"><div id="etapa"></div><div id="oido"></div></div>
+  </div>
+</div>
+<script>
+const send = (message) => { if (window.ipc) window.ipc.postMessage(message); };
+const BARS = 21;
+const bars = [];
+const onda = document.getElementById('onda');
+for (let i = 0; i < BARS; i++) bars.push(onda.appendChild(document.createElement('i')));
+// Taller in the middle, like a voice seen from the side.
+const shape = bars.map((_, i) => 0.35 + 0.65 * Math.sin(Math.PI * (i + 0.5) / BARS) ** 1.6);
+// Each bar sways at its own pace, so one level moves all of them differently.
+const sway = bars.map((_, i) => ({ speed: 5.5 + (i * 7 % 5) * 1.3, phase: i * 1.9 }));
+
+let heard = 0;      // the last level the app sent, 0 to 1
+let level = 0;      // what is drawn: follows `heard`, quick up and slow down
+let listening = false;
+let lastFrame = 0;
+let frames = 0;     // frames drawn while listening, reported for the log
+let pushes = 0;     // levels received while listening
+let loop = 0;
+
+function draw(now) {
+  const dt = Math.min(0.1, lastFrame ? (now - lastFrame) / 1000 : 0.016);
+  lastFrame = now;
+  // An ear's ballistics: up in a few hundredths, down over a quarter second.
+  const rate = heard > level ? 26 : 5.5;
+  level += (heard - level) * Math.min(1, dt * rate);
+  const t = now / 1000;
+  for (let i = 0; i < BARS; i++) {
+    const wobble = 0.62 + 0.38 * Math.sin(t * sway[i].speed + sway[i].phase);
+    const height = 0.1 + 0.9 * level * shape[i] * wobble;
+    bars[i].style.transform = 'scaleY(' + height.toFixed(3) + ')';
+  }
+  if (listening) frames++;
+}
+
+function tick(now) {
+  draw(now);
+  loop = listening || level > 0.01 ? requestAnimationFrame(tick) : 0;
+}
+
+function wake() {
+  if (!loop) { lastFrame = 0; loop = requestAnimationFrame(tick); }
+}
+
+// From the app, about thirty times a second while listening.
+window.sttLevel = (value) => {
+  heard = Math.max(0, Math.min(1, value));
+  if (listening) pushes++;
+  wake();
+  // A web view that is not being given frames still shows each level.
+  const now = performance.now();
+  if (now - lastFrame > 120) draw(now);
+};
+
+// The whole state: { stage, timer, raw }. `stage` is "escuchando",
+// "transcribiendo", "puliendo" or "fuera" (going away).
+window.sttDictation = (d) => {
+  const was = listening;
+  listening = d.stage === 'escuchando';
+  const raw = !listening && d.stage === 'puliendo' && d.raw ? d.raw : '';
+  document.body.classList.toggle('fuera', d.stage === 'fuera');
+  if (d.stage !== 'fuera') {
+    document.body.classList.toggle('espera', !listening);
+    document.body.classList.toggle('crudo', Boolean(raw));
+    document.getElementById('etapa').textContent = listening ? '' : d.stage + (raw ? '' : '…');
+    document.getElementById('oido').textContent = raw;
+  }
+  if (d.timer) document.getElementById('reloj').textContent = d.timer;
+  if (listening && !was) { frames = 0; pushes = 0; heard = 0; level = 0; wake(); }
+  if (!listening) heard = 0;
+  // Once per dictation, so the log can tell a meter that was not fed from
+  // one that was not drawn.
+  if (was && !listening) send('meter:' + pushes + ':' + frames);
+};
+send('ready');
+</script>
+</body>
+</html>

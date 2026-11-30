@@ -2,7 +2,7 @@
 //! work on what has been said so far.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ use crossbeam_channel::{unbounded, Receiver};
 
 use super::chunker::{Chunker, RATE};
 use super::engine::EngineCache;
+use super::meter::{self, AutoGain, Meter};
 use crate::audio_utils::Resampler;
 use crate::recording::mic::MicCapture;
 
@@ -44,7 +45,9 @@ pub struct Session {
     pub started: Instant,
     // Dropping the capture closes the channel, which is what ends the worker.
     mic: MicCapture,
-    level: Arc<AtomicU32>,
+    meter: Arc<Meter>,
+    /// For the bars only, with when it was last asked.
+    gain: parking_lot::Mutex<(AutoGain, Instant)>,
     cancelled: Arc<AtomicBool>,
     worker: JoinHandle<Option<Captured>>,
 }
@@ -55,26 +58,20 @@ impl Session {
     pub fn start(whisper: Whisper) -> Result<Self> {
         let (tx, rx) = unbounded::<Vec<f32>>();
         let mic = MicCapture::start(tx)?;
-        let level = Arc::new(AtomicU32::new(0));
+        let heard = Arc::new(Meter::default());
         let cancelled = Arc::new(AtomicBool::new(false));
         let (rate, channels) = (mic.sample_rate, mic.channels);
 
         // Two threads so the meter keeps moving while a piece is decoded:
         // one brings the audio to 16 kHz as it arrives, the other decodes.
         let (pcm_tx, pcm_rx) = unbounded::<Vec<f32>>();
-        let pump_level = level.clone();
+        let pump_meter = heard.clone();
         thread::spawn(move || {
             let mut resampler = Resampler::new(rate);
             let channels = usize::from(channels.max(1));
             while let Ok(chunk) = rx.recv() {
-                let mono: Vec<f32> = match channels {
-                    1 => chunk,
-                    n => chunk.chunks(n).map(|frame| frame.iter().sum::<f32>() / n as f32).collect(),
-                };
-                if !mono.is_empty() {
-                    let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len() as f32).sqrt();
-                    pump_level.store(rms.to_bits(), Ordering::Relaxed);
-                }
+                let mono = meter::mono(chunk, channels);
+                pump_meter.hear(&mono);
                 let mut out = Vec::with_capacity(mono.len() * RATE / rate.max(1) as usize + 16);
                 resampler.push(&mono, &mut out);
                 if pcm_tx.send(out).is_err() {
@@ -88,12 +85,17 @@ impl Session {
 
         let worker_cancelled = cancelled.clone();
         let worker = thread::spawn(move || decode(whisper, pcm_rx, &worker_cancelled));
-        Ok(Self { started: Instant::now(), mic, level, cancelled, worker })
+        let gain = parking_lot::Mutex::new((AutoGain::default(), Instant::now()));
+        Ok(Self { started: Instant::now(), mic, meter: heard, gain, cancelled, worker })
     }
 
-    /// Microphone level right now, 0 to 1.
+    /// Microphone level since it was last asked, 0 to 1, as the bars of
+    /// the floating recorder draw it.
     pub fn level(&self) -> f32 {
-        f32::from_bits(self.level.load(Ordering::Relaxed))
+        let mut gain = self.gain.lock();
+        let dt = gain.1.elapsed().as_secs_f32();
+        gain.1 = Instant::now();
+        gain.0.show(self.meter.recent(), dt)
     }
 
     /// Closes the microphone; what is left is waiting for whisper, which
@@ -103,7 +105,7 @@ impl Session {
     pub fn release(self) -> Pending {
         let spoken = self.started.elapsed();
         drop(self.mic);
-        Pending { spoken, worker: self.worker }
+        Pending { spoken, peak_level: self.meter.peak(), worker: self.worker }
     }
 
     /// Closes the microphone and throws the dictation away.
@@ -118,6 +120,9 @@ impl Session {
 pub struct Pending {
     /// How long the microphone was open.
     pub spoken: Duration,
+    /// The loudest the microphone got, as an RMS: near zero means it heard
+    /// nothing, whatever was said.
+    pub peak_level: f32,
     worker: JoinHandle<Option<Captured>>,
 }
 

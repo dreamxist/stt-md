@@ -51,6 +51,8 @@ pub enum Outcome {
 #[derive(Debug, Clone)]
 pub enum Event {
     Stage(Stage),
+    /// What whisper heard, when a language model is about to clean it.
+    Raw(String),
     /// The dictation is over, one way or another.
     Done(Outcome),
 }
@@ -102,8 +104,19 @@ impl Controller {
         self.active.is_some() || self.processing.load(Ordering::Relaxed) > 0
     }
 
+    /// Microphone level since it was last asked, 0 to 1.
     pub fn level(&self) -> f32 {
         self.active.as_ref().map_or(0.0, |a| a.session.level())
+    }
+
+    /// Loads the whisper model on another thread, so a dictation started
+    /// later finds it in memory.
+    pub fn preload(&self, model: std::path::PathBuf) {
+        let engines = self.engines.clone();
+        thread::spawn(move || match engines.get(&model) {
+            Ok((_, took)) => println!("[stt-md] dictation model preloaded in {}", secs(took)),
+            Err(e) => eprintln!("[stt-md] dictation model not preloaded: {e:#}"),
+        });
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -197,6 +210,7 @@ fn finish(
 ) -> Outcome {
     let Job { cfg, mode_name, mode, front, at } = job;
     let spoken = pending.spoken;
+    let peak_level = pending.peak_level;
     emit(Event::Stage(Stage::Transcribing));
     let captured = match pending.wait() {
         Ok(captured) => captured,
@@ -245,7 +259,10 @@ fn finish(
         return Outcome::Failed(error);
     }
     if raw.trim().is_empty() {
-        println!("[stt-md] dictation: {} of audio, no speech; nothing pasted", secs(spoken));
+        println!(
+            "[stt-md] dictation: {} of audio, no speech; nothing pasted (peak_level={peak_level:.4})",
+            secs(spoken)
+        );
         if let Some(name) = &audio {
             let _ = std::fs::remove_file(store.audio_dir().join(name));
         }
@@ -259,6 +276,7 @@ fn finish(
     let mut thinking = "none";
     let mut text = raw.clone();
     if mode.llm {
+        emit(Event::Raw(raw.clone()));
         emit(Event::Stage(Stage::Polishing));
         let context = AppContext {
             app: app.name.clone(),
@@ -312,13 +330,14 @@ fn finish(
     // writing the pasteboard and sending ⌘V, and total is from the key
     // coming up to ⌘V.
     println!(
-        "[stt-md] dictation timing: record={} transcribe={} polish={} paste={} total={} tail_audio={:.1}s \
+        "[stt-md] dictation timing: record={} transcribe={} polish={} paste={} total={} peak_level={:.4} tail_audio={:.1}s \
          tail_decode={} early_pieces={} model_load={} whisper={} llm={} thinking={} reasoned={} mode={} result={} app={}",
         secs(spoken),
         secs(raw_after),
         secs(polish_took),
         secs(paste_took),
         secs(total),
+        peak_level,
         tail_secs,
         secs(tail_decode),
         early_pieces,
