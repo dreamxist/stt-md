@@ -65,6 +65,9 @@ struct CandidateContent {
 struct CandidatePart {
     #[serde(default)]
     text: String,
+    /// Set on the parts that are the model's thinking, when it sends them.
+    #[serde(default)]
+    thought: bool,
 }
 
 /// The prompt in, the model's text out; with `json`, a JSON document.
@@ -107,7 +110,7 @@ pub fn generate(prompt: &str, model: &str, json: bool, timeout: Duration) -> Res
         .into_iter()
         .next()
         .and_then(|c| c.content)
-        .map(|c| c.parts.into_iter().map(|p| p.text).collect())
+        .map(|c| c.parts.into_iter().filter(|p| !p.thought).map(|p| p.text).collect())
         .unwrap_or_default();
     anyhow::ensure!(!text.is_empty(), "gemini returned no text");
     Ok(text)

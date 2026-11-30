@@ -126,6 +126,16 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
 
 /* Dictado */
 #dic-buscar{margin-bottom:8px}
+#llm-modelo,#llm-lista{height:28px;padding:0 8px;border-radius:7px;border:1px solid var(--linea);background:var(--lateral);font:400 12px var(--mono);color:var(--texto);min-width:0}
+#llm-modelo{flex:1;max-width:260px;user-select:text;-webkit-user-select:text}
+#llm-modelo::placeholder{color:var(--texto3)}
+#llm-lista{max-width:260px}
+#llm .que span{white-space:normal}
+#llm-aviso{color:var(--texto);font-weight:500}
+#llm-prueba{display:block}
+#llm-prueba .dicho{user-select:text;-webkit-user-select:text;cursor:text;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
+#llm-prueba .m,#llm-stats .valor{font:400 11px var(--mono);color:var(--texto3)}
+#llm-prueba .m{margin-top:4px}
 #dictados .fila{align-items:flex-start;padding-top:10px;padding-bottom:10px}
 #dictados .dicho{user-select:text;-webkit-user-select:text;cursor:text;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
 #dictados .abierta .dicho{display:block}
@@ -281,6 +291,21 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
         <div class="fila"><div class="que"><b>Vocabulario</b><span id="dic-vocab"></span></div><button class="boton" data-send="config">Editar</button></div>
         <div class="fila"><div class="que"><b>Modelo de voz</b><span id="dic-audio"></span></div><span class="valor" id="dic-modelo"></span></div>
       </div>
+    </div>
+    <div class="grupo">
+      <h4>Modelo que pule</h4>
+      <div class="filas" id="llm">
+        <div class="fila"><div class="que"><b id="llm-actual"></b><span id="llm-nota"></span><span id="llm-aviso" hidden>Este modelo razona antes de responder y no se puede desactivar: es lento para dictar</span></div><div class="chips" id="llm-presets" role="group" aria-label="Proveedor para pulir"></div></div>
+        <div class="fila" id="llm-lista-fila" hidden><div class="que"><b>Modelos de OpenRouter</b><span id="llm-lista-nota"></span></div><select id="llm-lista" aria-label="Modelos de OpenRouter"></select></div>
+        <div class="fila"><div class="que"><b>Modelo</b><span id="llm-modelo-nota"></span></div><input id="llm-modelo" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Identificador del modelo"><button class="boton" id="llm-usar">Usar</button></div>
+        <div class="fila" id="llm-key-fila"><div class="que"><b id="llm-key-titulo"></b><span id="llm-key-estado"></span></div><button class="boton" data-send="dictation_key" id="llm-key"></button><button class="boton peligro" data-send="dictation_remove_key" id="llm-key-quitar">Quitar</button></div>
+        <div class="fila"><div class="que"><b>Probar</b><span>Pule un dictado de muestra con este modelo y mide cuánto tarda</span></div><button class="boton" data-send="dictation_test" id="llm-probar">Probar</button></div>
+        <div class="fila" id="llm-prueba" hidden><div class="dicho" id="llm-prueba-texto"></div><div class="m" id="llm-prueba-datos"></div></div>
+      </div>
+    </div>
+    <div class="grupo" id="llm-stats-grupo" hidden>
+      <h4>Tiempo de pulido · últimos 7 días</h4>
+      <div class="filas" id="llm-stats"></div>
     </div>
     <div class="grupo">
       <h4>Historial <span id="n-historial"></span></h4>
@@ -484,7 +509,7 @@ function drawDictations() {
     const que = fila.appendChild(el('div', 'que'));
     const dicho = que.appendChild(el('div', 'dicho', d.text || '(sin texto: la transcripción falló; el audio quedó guardado)'));
     dicho.title = 'Doble clic: ver completo';
-    const datos = [d.when, d.app, d.duration, d.mode, d.model, d.pasted ? '' : 'sin pegar'].filter(Boolean).join(' · ');
+    const datos = [d.when, d.app, d.duration, d.mode, d.model && d.polish ? d.model + ' en ' + d.polish : d.model, d.pasted ? '' : 'sin pegar'].filter(Boolean).join(' · ');
     que.append(el('div', 'm', datos));
     // What whisper heard, when the cleanup changed it.
     if (d.raw) que.appendChild(el('div', 'crudo', d.raw)).hidden = !openDictations.has(d.id);
@@ -541,6 +566,91 @@ function drawDictationSettings(d) {
     : d.keep_audio_days
     ? 'El audio de cada dictado se guarda ' + d.keep_audio_days + ' días'
     : 'No se guarda el audio de los dictados';
+  drawDictationModel(d.llm);
+}
+
+// The provider chip that is pressed. It is the page's own until «Usar»:
+// the state arrives again every second and must not undo a click or what
+// is being typed in the field.
+let llmPreset = null;
+
+function drawDictationModel(m) {
+  const preset = (word) => m.presets.find((p) => p.word === word);
+  const pick = (word) => {
+    llmPreset = word;
+    $('llm-modelo').value = (preset(word) || { model: '' }).model;
+    drawLlmForm(m);
+  };
+  // What is in force changed (a click on «Usar», or an edit of the file).
+  if (changed('llm-en-uso', [m.provider, m.model, m.preset])) {
+    llmPreset = m.preset || (m.presets[0] || {}).word || null;
+    $('llm-modelo').value = m.preset ? m.model : (preset(llmPreset) || { model: '' }).model;
+  }
+  $('llm-actual').textContent = m.model ? m.model + ' · ' + m.provider : 'Sin modelo: se pega la transcripción';
+  $('llm-nota').textContent = m.own ? 'Solo para dictar; las reuniones siguen con su modelo'
+    : 'El mismo que resume las reuniones; elige otro para dictar';
+  $('llm-aviso').hidden = !m.slow;
+  if (changed('llm-presets', [m.presets, llmPreset])) {
+    $('llm-presets').replaceChildren(...m.presets.map((p) => {
+      const b = el('button', '', p.label);
+      b.setAttribute('aria-pressed', String(p.word === llmPreset));
+      b.onclick = () => pick(p.word);
+      return b;
+    }));
+  }
+  if (changed('llm-lista', m.models)) {
+    const options = m.models.map((model) => {
+      const o = el('option', '', model.id + (model.reasons === 'never' ? '' : ' · razonamiento apagado'));
+      o.value = model.id;
+      return o;
+    });
+    const first = el('option', '', 'Elegir…');
+    first.value = '';
+    $('llm-lista').replaceChildren(first, ...options);
+  }
+  $('llm-lista').onchange = (e) => { if (e.target.value) $('llm-modelo').value = e.target.value; };
+  $('llm-usar').onclick = () => {
+    const model = $('llm-modelo').value.trim();
+    if (llmPreset && model) send('dictation_llm:' + llmPreset + '|' + model);
+  };
+  drawLlmForm(m);
+
+  $('llm-key-fila').hidden = !m.takes_key;
+  $('llm-key-titulo').textContent = 'API key de ' + m.provider;
+  $('llm-key-estado').textContent = m.has_key ? 'Guardada en el Llavero' : 'Sin configurar: los dictados se pegan sin pulir';
+  $('llm-key').textContent = m.has_key ? 'Cambiar…' : 'Pegar…';
+  $('llm-key-quitar').hidden = !m.has_key;
+
+  const t = m.test;
+  $('llm-probar').disabled = !m.model || Boolean(t && t.running);
+  $('llm-probar').textContent = t && t.running ? 'Probando…' : 'Probar';
+  $('llm-prueba').hidden = !t || t.running;
+  if (t && !t.running) {
+    $('llm-prueba-texto').textContent = t.error ? 'No respondió: ' + t.error : t.text;
+    $('llm-prueba-datos').textContent = [t.model, t.took, t.reasoned ? 'razonó antes de responder' : ''].filter(Boolean).join(' · ');
+  }
+
+  $('llm-stats-grupo').hidden = m.stats.length === 0;
+  if (changed('llm-stats', m.stats)) {
+    $('llm-stats').replaceChildren(...m.stats.map((stat) => {
+      const fila = el('div', 'fila');
+      fila.appendChild(el('div', 'que')).append(el('b', '', stat.model));
+      fila.append(el('span', 'valor', 'mediana ' + stat.median + ' · ' + stat.count + (stat.count === 1 ? ' dictado' : ' dictados')));
+      return fila;
+    }));
+  }
+}
+
+// The part of the form that follows the pressed chip.
+function drawLlmForm(m) {
+  const router = llmPreset === 'openrouter';
+  $('llm-lista-fila').hidden = !router || m.models.length === 0;
+  $('llm-lista-nota').textContent = 'Los más nuevos de DeepSeek, Qwen, Kimi y GLM que pueden responder sin razonar';
+  $('llm-modelo').placeholder = router ? 'fabricante/modelo' : 'modelo';
+  $('llm-modelo-nota').textContent = !router ? 'El identificador tal como lo nombra el proveedor'
+    : m.models_failed ? 'No se pudo leer la lista de OpenRouter: escribe el identificador'
+    : 'Elige uno de la lista o escribe cualquier identificador de OpenRouter';
+  for (const b of $('llm-presets').children) b.setAttribute('aria-pressed', String(b.textContent === ((m.presets.find((p) => p.word === llmPreset) || {}).label)));
 }
 
 // The summary is Markdown; only its paragraphs, lists and headings are kept.

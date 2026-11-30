@@ -102,7 +102,7 @@ Cada dictado queda en el historial (`dictation/history.jsonl` en la carpeta de d
 Cada dictado deja en `stt-md.log` una línea `clave=valor` con sus tiempos (`grep "dictation timing" stt-md.log`):
 
 ```
-[stt-md] dictation timing: record=31.20s transcribe=1.84s polish=1.21s paste=0.03s total=3.10s tail_audio=9.3s tail_decode=1.80s early_pieces=1 model_load=0.00s whisper=ggml-large-v3-turbo-q5_0.bin llm=gemini-3.8-flash mode=super result=pasted app=Slack
+[stt-md] dictation timing: record=31.20s transcribe=1.84s polish=1.21s paste=0.03s total=3.10s tail_audio=9.3s tail_decode=1.80s early_pieces=1 model_load=0.00s whisper=ggml-large-v3-turbo-q5_0.bin llm=gemini-3.8-flash reasoned=false mode=super result=pasted app=Slack
 ```
 
 - `record`: cuánto estuvo abierto el micrófono.
@@ -180,9 +180,36 @@ model = "gemini-3.8-flash"
 | Ollama local | `http://localhost:11434/v1` (sin key) |
 
 - Con `[llm]`, se usa ese modelo y su respaldo, nada más; `summary_model`, `ollama_model` y `ollama_url` solo cuentan cuando no hay `[llm]`.
-- `dictation.llm_model` cambia solo el modelo con que se pulen los dictados, en el mismo proveedor.
+- `dictation.llm_model` cambia solo el modelo con que se pulen los dictados, en el mismo proveedor; para otro proveedor, ver [Un modelo distinto para dictar](#un-modelo-distinto-para-dictar).
 - **Las API keys nunca van en `config.toml` ni en el log.** Viven en el Llavero de macOS, una por proveedor (el nombre es el host de la `base_url`, o `name = "…"` en la tabla). En la ventana (Resumen y gasto, o Configuración) solo se puede pegar o quitar la key del proveedor elegido; al pegarla se prueba con una pregunta mínima al modelo configurado.
 - La línea de gasto del mes sigue siendo solo la de Gemini.
+
+### Un modelo distinto para dictar
+
+Los dictados pueden pulirse con un proveedor y las reuniones resumirse con otro. La tabla `[dictation.llm]` tiene la misma forma que `[llm]` y solo la lee el dictado:
+
+```toml
+# Las reuniones se siguen resumiendo con Gemini.
+[llm]
+provider = "gemini"
+model = "gemini-3.8-flash"
+
+# Los dictados se pulen con un modelo de OpenRouter.
+[dictation.llm]
+provider = "openai_compatible"
+base_url = "https://openrouter.ai/api/v1"
+model = "fabricante/modelo"            # el identificador tal como aparece en openrouter.ai/models
+
+[dictation.llm.fallback]               # opcional: si OpenRouter falla, antes de pegar la transcripción
+provider = "gemini"
+model = "gemini-3.8-flash"
+```
+
+- **Precedencia para dictar:** `[dictation.llm]`, si está; si no, `[llm]`; si no, las claves de siempre (`summary_model`, `ollama_model`). Con `[dictation.llm]` no se lee `dictation.llm_model`. Las reuniones nunca leen `[dictation.llm]`.
+- **Desde la ventana:** en «Dictado → Modelo que pule» se elige Gemini Flash u OpenRouter, se escribe el modelo (o se elige de la lista) y «Usar» lo escribe en `[dictation.llm]` de `config.toml`, sin tocar el resto del archivo ni sus comentarios. Ahí mismo se pega o se quita la API key de ese proveedor (va al Llavero) y «Probar» pule un dictado de muestra y muestra la respuesta y cuánto tardó.
+- **La lista de OpenRouter** no está escrita en el programa: se lee de su lista pública de modelos al abrir la ventana, y se ofrecen los más nuevos de DeepSeek, Qwen, Kimi (Moonshot) y GLM (Z.ai) que pueden responder sin razonar. Si no se puede leer, queda el campo de texto. Cualquier otro modelo de OpenRouter se puede escribir a mano.
+- **Modelos que razonan:** para dictar, a OpenRouter se le pide responder sin razonamiento (`reasoning: {effort: "none", exclude: true}`); si el modelo no lo permite, se le pide al menos dejarlo fuera de la respuesta, y la ventana avisa que ese modelo es lento para dictar. A otros proveedores no se les envía ese parámetro. Venga de donde venga, el razonamiento nunca se pega: se descartan los campos de razonamiento y los bloques `<think>…</think>` de la respuesta, y una respuesta que solo trae razonamiento cuenta como fallo (se pega la transcripción).
+- **Comparar modelos:** cada dictado del historial dice qué modelo lo pulió y cuánto tardó, y «Tiempo de pulido · últimos 7 días» muestra por modelo la mediana y cuántos dictados pulió. En el log, la línea `dictation timing` trae `llm=`, `polish=` y `reasoned=`.
 
 ### Traer el vocabulario de Superwhisper
 
@@ -514,6 +541,7 @@ src/
 │   └── whisper.rs       # whisper-rs wrapper: windows, progress, hallucination filters
 ├── llm/
 │   ├── gemini.rs        # optional cloud summarizer
+│   ├── models.rs        # OpenRouter's model list, read at runtime, and the window's presets
 │   ├── openai.rs        # any OpenAI-compatible provider (OpenRouter, OpenAI, xAI, DeepSeek…)
 │   ├── provider.rs      # the [llm] table, the fallback chain
 │   ├── ollama.rs        # /api/generate with format=json

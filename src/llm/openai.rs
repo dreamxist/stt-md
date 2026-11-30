@@ -240,6 +240,25 @@ pub fn must_reason(model: &str) -> bool {
     MUST_REASON.lock().map(|models| models.iter().any(|m| m == model)).unwrap_or(false)
 }
 
+/// Models seen to reason before an answer even though they were asked not
+/// to, or could not be asked: the window warns that they are slow.
+static REASONED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn remember_reasoned(model: &str) {
+    if let Ok(mut models) = REASONED.lock()
+        && !models.iter().any(|m| m == model)
+    {
+        models.push(model.to_string());
+    }
+}
+
+/// Whether this model has been seen reasoning since launch. A refusal of
+/// "no reasoning" alone does not count: a model that never reasons may
+/// refuse the parameter too.
+pub fn seen_reasoning(model: &str) -> bool {
+    REASONED.lock().map(|models| models.iter().any(|m| m == model)).unwrap_or(false)
+}
+
 /// [`chat`], saying what to do about reasoning. The request only carries
 /// that where the provider understands it; everywhere the thinking is
 /// taken out of the answer.
@@ -283,8 +302,10 @@ pub fn chat_with(
         (status, body) = send(false, thinking)?;
     }
     anyhow::ensure!(status.is_success(), "{}", failure(status, &body));
-    let mut answer = parse_answer(&body)?;
-    answer.reasoned |= thinking == Thinking::Hidden;
+    let answer = parse_answer(&body)?;
+    if answer.reasoned && thinking != Thinking::Default {
+        remember_reasoned(model);
+    }
     Ok(answer)
 }
 

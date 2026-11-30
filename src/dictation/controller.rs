@@ -218,7 +218,7 @@ fn finish(
         })
         .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()));
     let app = front.clone().unwrap_or_default();
-    let entry = |text: &str, model: Option<String>, pasted: bool| Entry {
+    let entry = |text: &str, model: Option<String>, polish: Option<Duration>, pasted: bool| Entry {
         id: id.clone(),
         at,
         text: text.to_string(),
@@ -229,6 +229,7 @@ fn finish(
         duration_ms: spoken.as_millis() as u64,
         audio: audio.clone(),
         model,
+        polish_ms: polish.map(|took| took.as_millis() as u64),
         pasted,
     };
     let record = |entry: &Entry| {
@@ -240,7 +241,7 @@ fn finish(
     if let Some(error) = error {
         eprintln!("[stt-md] dictation: transcription failed after {}: {error}", secs(raw_after));
         // What was decoded before the failure, if anything, is kept.
-        record(&entry(&raw, None, false));
+        record(&entry(&raw, None, None, false));
         return Outcome::Failed(error);
     }
     if raw.trim().is_empty() {
@@ -254,6 +255,7 @@ fn finish(
     let mut model = None;
     let mut polish_took = Duration::ZERO;
     let mut llm_note = String::from("none");
+    let mut reasoned = false;
     let mut text = raw.clone();
     if mode.llm {
         emit(Event::Stage(Stage::Polishing));
@@ -268,13 +270,16 @@ fn finish(
         let reply = polish::polish(&cfg, &request);
         polish_took = asked.elapsed();
         match reply {
-            Ok((reply, used)) => match prompt::clean_reply(&reply, &raw) {
+            Ok(polished) => match {
+                reasoned = polished.reasoned;
+                prompt::clean_reply(&polished.text, &raw)
+            } {
                 Some(clean) => {
-                    llm_note = used.clone();
+                    llm_note = polished.model.clone();
                     text = clean;
-                    model = Some(used);
+                    model = Some(polished.model);
                 }
-                None => llm_note = format!("{used},refused-raw-used"),
+                None => llm_note = format!("{},refused-raw-used", polished.model),
             },
             Err(e) => {
                 llm_note = String::from("failed-raw-used");
@@ -286,7 +291,8 @@ fn finish(
 
     // On record before the paste is tried, so nothing after this can lose it.
     let keys = SystemKeys;
-    record(&entry(&text, model, keys.allowed()));
+    let polished_in = model.is_some().then_some(polish_took);
+    record(&entry(&text, model, polished_in, keys.allowed()));
     let pasting = Instant::now();
     let mut paste_took = None;
     let inserted = clipboard::insert(&SystemPasteboard, &keys, &text, || {
@@ -305,7 +311,7 @@ fn finish(
     // coming up to ⌘V.
     println!(
         "[stt-md] dictation timing: record={} transcribe={} polish={} paste={} total={} tail_audio={:.1}s \
-         tail_decode={} early_pieces={} model_load={} whisper={} llm={} mode={} result={} app={}",
+         tail_decode={} early_pieces={} model_load={} whisper={} llm={} reasoned={} mode={} result={} app={}",
         secs(spoken),
         secs(raw_after),
         secs(polish_took),
@@ -317,6 +323,7 @@ fn finish(
         secs(load),
         cfg.dictation_whisper_model_path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         llm_note,
+        reasoned,
         mode_name,
         match inserted {
             Inserted::Pasted => "pasted",

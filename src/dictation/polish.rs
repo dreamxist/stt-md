@@ -5,16 +5,27 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::llm::{self, provider};
 
+/// A dictation as a model cleaned it.
+pub struct Polished {
+    pub text: String,
+    pub model: String,
+    /// The model reasoned before answering, which is why it took long.
+    pub reasoned: bool,
+}
+
 /// The model's answer and the model that gave it, trying each configured
 /// model in turn. `Err` carries the last failure when none answered; the
 /// caller pastes the raw transcript then.
-pub fn polish(cfg: &Config, prompt: &str) -> Result<(String, String), String> {
+pub fn polish(cfg: &Config, prompt: &str) -> Result<Polished, String> {
+    polish_with(&cfg.dictation_chain(), cfg, prompt)
+}
+
+/// [`polish`] with the models given, for trying one out from the window.
+pub fn polish_with(chain: &[llm::Backend], cfg: &Config, prompt: &str) -> Result<Polished, String> {
     let timeout = Duration::from_secs(cfg.dictation.llm_timeout_secs.max(1));
-    let chain = cfg.dictation_chain();
     // One try each: someone is waiting with the cursor in a field.
-    provider::first_answer(&chain, 1, |backend| {
-        let text = llm::generate(backend, prompt, false, timeout).map_err(|e| format!("{e:#}"))?;
-        if text.trim().is_empty() { Err("devolvió un texto vacío".to_string()) } else { Ok(text) }
+    provider::first_answer(chain, 1, |backend| {
+        llm::generate_quick(backend, prompt, timeout).map_err(|e| format!("{e:#}"))
     })
-    .map(|(text, backend)| (text, backend.model().to_string()))
+    .map(|(answer, backend)| Polished { text: answer.text, model: backend.model().to_string(), reasoned: answer.reasoned })
 }
