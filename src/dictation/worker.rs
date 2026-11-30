@@ -10,7 +10,7 @@ use chrono::{DateTime, Local};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 
 use super::clipboard::{InsertOptions, PasteOutcome, insert};
-use super::history::{DictationEntry, HistoryStore, audio_path};
+use super::history::{DictationEntry, HistoryStore, audio_path, private_file};
 use super::macos::{SystemKeys, SystemPasteboard};
 use super::prompt::{AppContext, build_cleanup_prompt, parse_cleanup};
 use super::settings::{Mode, ModeKind};
@@ -245,7 +245,8 @@ fn write_wav(path: &std::path::Path, samples: &[f32]) -> anyhow::Result<()> {
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut w = hound::WavWriter::create(path, spec)?;
+    let file = private_file().write(true).truncate(true).open(path)?;
+    let mut w = hound::WavWriter::new(std::io::BufWriter::new(file), spec)?;
     for s in samples {
         w.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)?;
     }

@@ -34,6 +34,16 @@ pub struct HistoryStore {
     path: PathBuf,
 }
 
+/// Owner-only: what he dictates is nobody else's on a shared Mac, whatever
+/// the umask or `STT_MD_HOME` says.
+pub fn private_file() -> std::fs::OpenOptions {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
 impl HistoryStore {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
@@ -45,8 +55,7 @@ impl HistoryStore {
         }
         let mut line = serde_json::to_string(entry)?;
         line.push('\n');
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
+        let mut f = private_file()
             .append(true)
             .open(&self.path)
             .with_context(|| format!("could not open {}", self.path.display()))?;
