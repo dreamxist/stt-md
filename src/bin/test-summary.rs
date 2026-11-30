@@ -39,10 +39,12 @@ fn main() -> Result<()> {
 
     println!("\ncalling ollama (qwen2.5:7b)...");
     let t0 = Instant::now();
-    let json = llm::ollama::generate_json(
+    let json = llm::ollama::generate(
         &prompt,
         llm::ollama::DEFAULT_MODEL,
         llm::ollama::DEFAULT_URL,
+        true,
+        std::time::Duration::from_secs(600),
     )?;
     println!("got response in {}ms", t0.elapsed().as_millis());
     println!("\n--- RAW RESPONSE ---\n{json}\n");

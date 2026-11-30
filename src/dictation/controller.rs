@@ -252,7 +252,8 @@ fn finish(
     }
 
     let mut model = None;
-    let mut llm_note = String::from("no llm");
+    let mut polish_took = Duration::ZERO;
+    let mut llm_note = String::from("none");
     let mut text = raw.clone();
     if mode.llm {
         emit(Event::Stage(Stage::Polishing));
@@ -264,50 +265,62 @@ fn finish(
         };
         let request = prompt::polish_prompt(mode.prompt.as_deref(), &raw, &context, &cfg.dictation.vocabulary);
         let asked = Instant::now();
-        match polish::polish(&cfg, &request) {
+        let reply = polish::polish(&cfg, &request);
+        polish_took = asked.elapsed();
+        match reply {
             Ok((reply, used)) => match prompt::clean_reply(&reply, &raw) {
                 Some(clean) => {
-                    llm_note = format!("llm {} ({used})", secs(asked.elapsed()));
+                    llm_note = used.clone();
                     text = clean;
                     model = Some(used);
                 }
-                None => {
-                    llm_note = format!("llm {} ({used}) answered something else; raw text used", secs(asked.elapsed()));
-                }
+                None => llm_note = format!("{used},refused-raw-used"),
             },
             Err(e) => {
-                llm_note = format!("llm failed after {}; raw text used", secs(asked.elapsed()));
+                llm_note = String::from("failed-raw-used");
                 crate::notifications::dictation_raw(&e);
             }
         }
     }
     let text = replacements::apply(&text, &cfg.dictation.replacements);
-    let ready_after = released.elapsed();
 
     // On record before the paste is tried, so nothing after this can lose it.
     let keys = SystemKeys;
     record(&entry(&text, model, keys.allowed()));
+    let pasting = Instant::now();
+    let mut paste_took = None;
     let inserted = clipboard::insert(&SystemPasteboard, &keys, &text, || {
+        // ⌘V is out; what follows is only the wait to put the pasteboard back.
+        paste_took = Some(pasting.elapsed());
         thread::sleep(Duration::from_millis(cfg.dictation.restore_clipboard_ms));
     });
+    let paste_took = paste_took.unwrap_or_else(|| pasting.elapsed());
+    let total = pasting.duration_since(released) + paste_took;
     store.sweep_audio(cfg.dictation.keep_audio_days, SystemTime::now());
 
+    // One line per dictation, `key=value`, to grep and to measure:
+    // record is how long the microphone was open, transcribe is from the
+    // key coming up to the raw text, polish is the language model, paste is
+    // writing the pasteboard and sending ⌘V, and total is from the key
+    // coming up to ⌘V.
     println!(
-        "[stt-md] dictation: {} of audio · raw text {} after release ({} decoding the last {:.1}s; {} piece(s) decoded \
-         while speaking; model load {}) · {} · text ready {} after release · {} · mode {} · app {}",
+        "[stt-md] dictation timing: record={} transcribe={} polish={} paste={} total={} tail_audio={:.1}s \
+         tail_decode={} early_pieces={} model_load={} llm={} mode={} result={} app={}",
         secs(spoken),
         secs(raw_after),
-        secs(tail_decode),
+        secs(polish_took),
+        secs(paste_took),
+        secs(total),
         tail_secs,
+        secs(tail_decode),
         early_pieces,
         secs(load),
         llm_note,
-        secs(ready_after),
+        mode_name,
         match inserted {
             Inserted::Pasted => "pasted",
-            Inserted::OnPasteboard => "left on the pasteboard (no Accessibility permission)",
+            Inserted::OnPasteboard => "on-pasteboard-no-accessibility",
         },
-        mode_name,
         if app.name.is_empty() { "?" } else { &app.name },
     );
     match inserted {

@@ -1,6 +1,12 @@
 pub mod gemini;
 pub mod ollama;
+pub mod openai;
 pub mod prompts;
+pub mod provider;
+
+use std::time::Duration;
+
+pub use provider::Backend;
 
 use std::collections::{HashMap, HashSet};
 
@@ -48,34 +54,52 @@ pub struct MeetingSummary {
 ///
 /// Never returns an error on purpose: losing a meeting because a local 7B model
 /// emitted broken JSON is a worse outcome than a note without a summary.
-pub fn summarize_with_fallback(prompt: &str, models: &[&str], url: &str) -> MeetingSummary {
-    let mut last_error = String::from("no summary model configured");
-    for (i, model) in models.iter().enumerate() {
-        let attempts = if i + 1 == models.len() { 2 } else { 1 };
-        for _ in 0..attempts {
-            match summarize_once(prompt, model, url) {
-                Ok(mut s) => {
-                    s.model = Some((*model).to_string());
-                    return s;
-                }
-                Err(e) => {
-                    eprintln!("[stt-md] summary with {model} failed: {e:#}");
-                    last_error = e.to_string();
-                }
-            }
+pub fn summarize_with_fallback(prompt: &str, chain: &[Backend]) -> MeetingSummary {
+    let answer = provider::first_answer(chain, 2, |backend| {
+        summarize_once(prompt, backend).map_err(|e| format!("{e:#}"))
+    });
+    match answer {
+        Ok((mut summary, backend)) => {
+            summary.model = Some(backend.model().to_string());
+            summary
         }
+        Err(e) => MeetingSummary::unsummarized(&e),
     }
-    MeetingSummary::unsummarized(&last_error)
 }
 
-fn summarize_once(prompt: &str, model: &str, url: &str) -> anyhow::Result<MeetingSummary> {
-    let raw = if model.starts_with("gemini-") {
-        gemini::generate_json(prompt, model)?
-    } else {
-        ollama::generate_json(prompt, model, url)?
-    };
-    serde_json::from_str(&raw)
-        .map_err(|e| anyhow::anyhow!("{model} returned invalid JSON: {e}\n--- raw ---\n{raw}"))
+/// How long a summary may take: a long meeting on a local model is slow.
+const SUMMARY_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn summarize_once(prompt: &str, backend: &Backend) -> anyhow::Result<MeetingSummary> {
+    let raw = generate(backend, prompt, true, SUMMARY_TIMEOUT)?;
+    serde_json::from_str(json_object(&raw))
+        .map_err(|e| anyhow::anyhow!("{} returned invalid JSON: {e}\n--- raw ---\n{raw}", backend.model()))
+}
+
+/// The JSON object inside an answer. Providers that cannot be told to
+/// answer in JSON only tend to wrap it in a code fence or a sentence.
+fn json_object(raw: &str) -> &str {
+    match (raw.find('{'), raw.rfind('}')) {
+        (Some(start), Some(end)) if start < end => &raw[start..=end],
+        _ => raw,
+    }
+}
+
+/// Asks one model. `json` asks for a JSON object, for the summaries; plain
+/// text is for the dictation cleanup.
+pub fn generate(backend: &Backend, prompt: &str, json: bool, timeout: Duration) -> anyhow::Result<String> {
+    match backend {
+        Backend::Gemini { model } => gemini::generate(prompt, model, json, timeout),
+        Backend::Ollama { url, model } => ollama::generate(prompt, model, url, json, timeout),
+        Backend::OpenAi { name, base_url, model } => {
+            let key = backend.key_name().and_then(crate::api_key::key_for);
+            anyhow::ensure!(
+                key.is_some() || backend.key_name().is_none(),
+                "no hay API key guardada para {name}: agrégala desde la ventana de stt-md"
+            );
+            openai::chat(base_url, key.as_deref(), model, prompt, json, timeout)
+        }
+    }
 }
 
 impl MeetingSummary {
@@ -328,7 +352,10 @@ mod tests {
     #[test]
     fn a_dead_summarizer_still_yields_a_note() {
         // Port 1 refuses instantly: stands in for ollama down or babbling.
-        let s = summarize_with_fallback("cualquier cosa", &["qwen2.5:7b"], "http://127.0.0.1:1");
+        let chain = [Backend::Ollama { url: "http://127.0.0.1:1".into(), model: "qwen2.5:7b".into() }];
+        assert_eq!(json_object("```json\n{\"a\": {\"b\": 1}}\n```"), "{\"a\": {\"b\": 1}}");
+        assert_eq!(json_object("sin llaves"), "sin llaves");
+        let s = summarize_with_fallback("cualquier cosa", &chain);
         assert_eq!(s.title, "Reunión sin resumen");
         assert!(s.summary_md.contains("transcripción"), "{}", s.summary_md);
         assert!(s.decisions.is_empty() && s.action_items.is_empty() && s.people.is_empty());

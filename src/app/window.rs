@@ -189,6 +189,8 @@ pub struct PageState {
     pub summary: String,
     pub spend: String,
     pub has_key: bool,
+    /// Whose key the buttons paste and remove: "Gemini", "openrouter.ai".
+    pub key_provider: String,
     /// Size of the recordings folder, as text ("1,2 GB").
     pub recordings: String,
     /// Microphone level right now, 0 to 1.
@@ -939,6 +941,7 @@ mod tests {
             summary: "Resumen: local (modelo)".to_string(),
             spend: "Gasto Gemini nov: US$0,00 · 0 resúmenes".to_string(),
             has_key: false,
+            key_provider: "Gemini".to_string(),
             recordings: "1,2 GB".to_string(),
             level: 0.25,
             pill: false,
@@ -1046,7 +1049,7 @@ mod tests {
         let keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
         let mut expected = vec![
             "version", "recording", "timer", "source", "hotkey", "mode", "video_supported", "processing",
-            "failed", "summary", "spend", "has_key", "recordings", "level", "pill", "keep_days",
+            "failed", "summary", "spend", "has_key", "key_provider", "recordings", "level", "pill", "keep_days",
             "notes_dir", "dictation", "permissions",
         ];
         expected.sort_unstable();

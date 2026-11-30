@@ -91,7 +91,7 @@ Un dictado olvidado se corta solo a los 10 minutos (`max_secs`).
 
 1. Whisper transcribe en local, con Metal. El modelo queda cargado en memoria entre dictados (se suelta tras 15 minutos sin usarlo) y empieza a transcribir mientras todavía se está hablando: un dictado largo se corta en las pausas en trozos de hasta 28 s, y al soltar la tecla solo falta el último.
 2. Según el **modo**:
-   - `super` (por defecto): un modelo de lenguaje limpia el texto. Conserva las palabras y el español de Chile, corrige puntuación, mayúsculas y tildes, quita muletillas y falsos comienzos, no agrega nada, y adapta el formato a la app que está al frente (más corto y sin formato en un chat, con párrafos y listas en un editor, texto plano en una terminal). Recibe el nombre de la app y el título de la ventana; con `selected_text_context = true`, también el texto seleccionado. Usa Gemini si hay API key y, si no hay o falla, el modelo local de Ollama; si los dos fallan se pega la transcripción tal cual y se avisa.
+   - `super` (por defecto): un modelo de lenguaje limpia el texto. Conserva las palabras y el español de Chile, corrige puntuación, mayúsculas y tildes, quita muletillas y falsos comienzos, no agrega nada, y adapta el formato a la app que está al frente (más corto y sin formato en un chat, con párrafos y listas en un editor, texto plano en una terminal). Recibe el nombre de la app y el título de la ventana; con `selected_text_context = true`, también el texto seleccionado. Usa Gemini si hay API key y, si no hay o falla, el modelo local de Ollama (u [otro proveedor](#otros-proveedores-de-modelo-de-lenguaje)); si los dos fallan se pega la transcripción tal cual y se avisa.
    - `voz`: la transcripción tal cual, sin modelo de lenguaje.
    - Se pueden definir más modos en `config.toml`, cada uno con sus instrucciones.
 3. Se aplican los **reemplazos** (palabra completa, sin distinguir mayúsculas).
@@ -99,11 +99,18 @@ Un dictado olvidado se corta solo a los 10 minutos (`max_secs`).
 
 Cada dictado queda en el historial (`dictation/history.jsonl` en la carpeta de datos de la app, junto a `config.toml`): el texto pegado, la transcripción original, el modo, la app, la duración y la hora. Se guarda antes de intentar pegar, así que un pegado que falla nunca pierde el texto. El audio de cada dictado se guarda en `dictation/audio/` durante 7 días (`keep_audio_days`; con 0 no se guarda).
 
-Cada dictado deja en `stt-md.log` una línea con sus tiempos, contados desde que se suelta la tecla:
+Cada dictado deja en `stt-md.log` una línea `clave=valor` con sus tiempos (`grep "dictation timing" stt-md.log`):
 
 ```
-[stt-md] dictation: 31.20s of audio · raw text 1.84s after release (1.80s decoding the last 9.3s; 1 piece(s) decoded while speaking; model load 0.00s) · llm 1.21s (gemini-3.8-flash) · text ready 3.10s after release · pasted · mode super · app Slack
+[stt-md] dictation timing: record=31.20s transcribe=1.84s polish=1.21s paste=0.03s total=3.10s tail_audio=9.3s tail_decode=1.80s early_pieces=1 model_load=0.00s llm=gemini-3.8-flash mode=super result=pasted app=Slack
 ```
+
+- `record`: cuánto estuvo abierto el micrófono.
+- `transcribe`: desde que se suelta la tecla hasta tener la transcripción.
+- `polish`: lo que tardó el modelo de lenguaje (0 en modo `voz`).
+- `paste`: escribir el portapapeles y enviar ⌘V.
+- `total`: desde que se suelta la tecla hasta que ⌘V sale.
+- `tail_audio` / `tail_decode`: los segundos de audio que quedaban por transcribir al soltar y lo que tardaron; `early_pieces`: trozos transcritos mientras se hablaba; `model_load`: carga del modelo, si hizo falta.
 
 ### Configuración
 
@@ -146,6 +153,37 @@ prompt = "Redacta lo dictado como un correo breve y cordial, sin agregar informa
   ```
 
   Mientras ese archivo no exista, se dicta con el modelo de las reuniones.
+
+### Otros proveedores de modelo de lenguaje
+
+Por defecto todo sigue igual que antes: Gemini si hay API key (o `summary_model`), y el modelo local de Ollama de respaldo. Para usar otro proveedor, tanto para pulir los dictados como para resumir las reuniones, se agrega una tabla `[llm]`:
+
+```toml
+[llm]
+provider = "openai_compatible"            # o "gemini"
+base_url = "https://openrouter.ai/api/v1"
+model = "deepseek/deepseek-chat"
+
+[llm.fallback]                             # opcional, uno solo
+provider = "gemini"
+model = "gemini-3.8-flash"
+```
+
+`openai_compatible` es un solo cliente para cualquier API de chat-completions; cambia la `base_url`:
+
+| Proveedor | `base_url` |
+|---|---|
+| OpenRouter (incluye DeepSeek, Qwen, Kimi, GLM) | `https://openrouter.ai/api/v1` |
+| OpenAI | `https://api.openai.com/v1` (la que se usa si se omite) |
+| xAI Grok | `https://api.x.ai/v1` |
+| DeepSeek | `https://api.deepseek.com/v1` |
+| Claude, por el endpoint compatible de Anthropic | `https://api.anthropic.com/v1` |
+| Ollama local | `http://localhost:11434/v1` (sin key) |
+
+- Con `[llm]`, se usa ese modelo y su respaldo, nada más; `summary_model`, `ollama_model` y `ollama_url` solo cuentan cuando no hay `[llm]`.
+- `dictation.llm_model` cambia solo el modelo con que se pulen los dictados, en el mismo proveedor.
+- **Las API keys nunca van en `config.toml` ni en el log.** Viven en el Llavero de macOS, una por proveedor (el nombre es el host de la `base_url`, o `name = "…"` en la tabla). En la ventana (Resumen y gasto, o Configuración) solo se puede pegar o quitar la key del proveedor elegido; al pegarla se prueba con una pregunta mínima al modelo configurado.
+- La línea de gasto del mes sigue siendo solo la de Gemini.
 
 ### Traer el vocabulario de Superwhisper
 
@@ -477,6 +515,8 @@ src/
 │   └── whisper.rs       # whisper-rs wrapper: windows, progress, hallucination filters
 ├── llm/
 │   ├── gemini.rs        # optional cloud summarizer
+│   ├── openai.rs        # any OpenAI-compatible provider (OpenRouter, OpenAI, xAI, DeepSeek…)
+│   ├── provider.rs      # the [llm] table, the fallback chain
 │   ├── ollama.rs        # /api/generate with format=json
 │   ├── prompts.rs       # structured-summary prompt with vault vocabulary
 │   └── mod.rs           # MeetingSummary + enforce_vocab()

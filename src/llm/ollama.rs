@@ -26,16 +26,9 @@ struct GenerateResponse {
     response: String,
 }
 
-pub fn generate_json(prompt: &str, model: &str, base_url: &str) -> Result<String> {
-    generate(prompt, model, base_url, Some("json"), Duration::from_secs(600))
-}
-
-/// Plain text out, for the dictation cleanup.
-pub fn generate_text(prompt: &str, model: &str, base_url: &str, timeout: Duration) -> Result<String> {
-    generate(prompt, model, base_url, None, timeout)
-}
-
-fn generate(prompt: &str, model: &str, base_url: &str, format: Option<&str>, timeout: Duration) -> Result<String> {
+/// The prompt in, the model's text out; with `json`, a JSON document.
+pub fn generate(prompt: &str, model: &str, base_url: &str, json: bool, timeout: Duration) -> Result<String> {
+    let format = json.then_some("json");
     let client = reqwest::blocking::Client::builder()
         .timeout(timeout)
         .build()?;

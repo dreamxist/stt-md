@@ -13,11 +13,15 @@ fn main() -> Result<()> {
         std::process::exit(1);
     };
     let cfg = Config::load_or_init()?;
-    let models: Vec<String> = match args.get(3) {
-        Some(m) => vec![m.clone()],
-        None => cfg.summary_models(),
-    };
-    let models: Vec<&str> = models.iter().map(String::as_str).collect();
+    // A model given here is asked at the configured provider.
+    let mut chain = cfg.summary_chain();
+    if let Some(model) = args.get(3) {
+        chain = if model.starts_with("gemini-") {
+            vec![llm::Backend::Gemini { model: model.clone() }]
+        } else {
+            chain.first().map(|first| first.with_model(model)).into_iter().collect()
+        };
+    }
     let vault_root = PathBuf::from(vault_root);
 
     let content = std::fs::read_to_string(note).with_context(|| format!("reading {note}"))?;
@@ -34,7 +38,7 @@ fn main() -> Result<()> {
         .map(|d| vault::scanner::scan_areas(&vault_root, d))
         .unwrap_or_default();
     let prompt = llm::prompts::build_summary_prompt(&transcript, &vocab, &areas, None);
-    let mut summary = llm::summarize_with_fallback(&prompt, &models, &cfg.ollama_url);
+    let mut summary = llm::summarize_with_fallback(&prompt, &chain);
     summary.enforce_vocab(&vocab);
     summary.enforce_area(&areas);
     summary.enforce_grounding(&transcript);

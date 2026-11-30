@@ -67,19 +67,9 @@ struct CandidatePart {
     text: String,
 }
 
-/// Same contract as `ollama::generate_json`: the prompt in, the model's JSON
-/// text out.
-pub fn generate_json(prompt: &str, model: &str) -> Result<String> {
-    generate(prompt, model, Some("application/json"), Duration::from_secs(300))
-}
-
-/// Plain text out, for the dictation cleanup. `timeout` is short there:
-/// someone is waiting for the text with the cursor in a field.
-pub fn generate_text(prompt: &str, model: &str, timeout: Duration) -> Result<String> {
-    generate(prompt, model, None, timeout)
-}
-
-fn generate(prompt: &str, model: &str, mime: Option<&'static str>, timeout: Duration) -> Result<String> {
+/// The prompt in, the model's text out; with `json`, a JSON document.
+pub fn generate(prompt: &str, model: &str, json: bool, timeout: Duration) -> Result<String> {
+    let mime = json.then_some("application/json");
     let key = crate::api_key::gemini_key()
         .context("no Gemini key: add one from the stt-md menu or set GEMINI_API_KEY")?;
     let client = reqwest::blocking::Client::builder()

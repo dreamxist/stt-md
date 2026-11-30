@@ -155,9 +155,11 @@ pub fn process(
 
     on_stage(Stage::Summarizing);
     let calendar_title = input.calendar_title.as_deref();
-    let models = cfg.summary_models();
-    let model_refs: Vec<&str> = models.iter().map(String::as_str).collect();
-    println!("[stt-md] summarizing with {}", models.join(" → "));
+    let chain = cfg.summary_chain();
+    println!(
+        "[stt-md] summarizing with {}",
+        chain.iter().map(|b| b.model()).collect::<Vec<_>>().join(" → ")
+    );
     let t0 = Instant::now();
 
     match cfg.output_mode {
@@ -182,7 +184,7 @@ pub fn process(
             // out of reach and a 7B model returns broken JSON often enough.
             // Each model in the chain gets its turn, and if all fail the note
             // is written with the transcript and says why it has no summary.
-            let mut summary = llm::summarize_with_fallback(&prompt, &model_refs, &cfg.ollama_url);
+            let mut summary = llm::summarize_with_fallback(&prompt, &chain);
             println!("[stt-md] summary by {:?} in {}ms", summary.model, t0.elapsed().as_millis());
             summary.enforce_vocab(&vocab);
             summary.enforce_area(&areas);
@@ -248,7 +250,7 @@ pub fn process(
         }
         OutputMode::Simple => {
             let prompt = llm::prompts::build_simple_summary_prompt(&transcript_text, calendar_title);
-            let mut summary = llm::summarize_with_fallback(&prompt, &model_refs, &cfg.ollama_url);
+            let mut summary = llm::summarize_with_fallback(&prompt, &chain);
             println!("[stt-md] summary by {:?} in {}ms", summary.model, t0.elapsed().as_millis());
             summary.normalize_simple(4);
             summary.enforce_grounding(&transcript_text);

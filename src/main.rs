@@ -38,6 +38,7 @@ use app::window::{
 use app_state::AppState;
 use config::{Config, OutputMode};
 use jobs::{Job, JobEvent, JobStatus, SharedConfig};
+use stt_md::llm::Backend;
 use pipeline::{RecordingInput, Stage};
 use recording::{CaptureMode, RecordingSession};
 
@@ -254,15 +255,43 @@ fn claim_single_instance() -> anyhow::Result<Option<std::fs::File>> {
     }
 }
 
-fn configure_gemini_key() {
-    let Some(key) = api_key::ask_for_gemini_key() else {
+/// The model whose provider the key buttons are about: the first of the
+/// chain that takes a key. `None` when everything runs on this machine.
+fn key_backend(cfg: &Config) -> Option<Backend> {
+    // Without `[llm]` the chain only has Gemini once a key is saved, and
+    // the buttons are how one gets saved.
+    let gemini = Backend::Gemini { model: stt_md::llm::gemini::DEFAULT_MODEL.to_string() };
+    let fallback = cfg.llm.is_none().then_some(gemini);
+    cfg.summary_chain().into_iter().find(|b| b.key_name().is_some()).or(fallback)
+}
+
+/// Asks for the key of the chosen provider, proves it works and saves it.
+fn configure_key(backend: &Backend) {
+    let (Some(name), label) = (backend.key_name(), backend.provider_label()) else {
         return;
     };
-    let result = api_key::validate_gemini_key(&key).and_then(|()| api_key::save_gemini_key(&key));
+    let Some(key) = api_key::ask_for_key(&label) else {
+        return;
+    };
+    let proven = match backend {
+        Backend::Gemini { .. } => api_key::validate_gemini_key(&key),
+        // One tiny question: proves the key, the URL and the model at once.
+        Backend::OpenAi { base_url, model, .. } => stt_md::llm::openai::chat(
+            base_url,
+            Some(&key),
+            model,
+            "Responde solo: ok",
+            false,
+            Duration::from_secs(30),
+        )
+        .map(|_| ()),
+        Backend::Ollama { .. } => Ok(()),
+    };
+    let result = proven.and_then(|()| api_key::save_key(name, &key));
     match result {
         Ok(()) => api_key::show_message(
             "stt-md",
-            "Listo: la key funciona y quedó guardada en el Llavero. Las próximas reuniones se resumen con Gemini.",
+            &format!("Listo: la key de {label} funciona y quedó guardada en el Llavero."),
         ),
         Err(e) => api_key::show_message("stt-md", &format!("No se guardó la key: {e:#}")),
     }
@@ -445,6 +474,9 @@ struct App {
     summary_text: String,
     spend_text: String,
     has_key: bool,
+    /// The provider the key buttons are about ("Gemini", "openrouter.ai");
+    /// empty when no model in use takes a key.
+    key_provider: String,
     recordings_text: String,
     /// Set by the first `quit`, which the loop's last event would repeat.
     has_quit: bool,
@@ -621,6 +653,7 @@ fn run() -> anyhow::Result<()> {
         summary_text: String::new(),
         spend_text: String::new(),
         has_key: false,
+        key_provider: String::new(),
         recordings_text: String::new(),
         has_quit: false,
         last_redraw: Instant::now() - REDRAW,
@@ -1026,17 +1059,17 @@ impl App {
             Action::ShowRecordings => open(&paths::recordings_dir()),
             Action::ConfigureKey => {
                 let tx = self.key_tx.clone();
-                thread::spawn(move || {
-                    configure_gemini_key();
-                    let _ = tx.send(());
-                });
+                if let Some(backend) = key_backend(&cfg) {
+                    thread::spawn(move || {
+                        configure_key(&backend);
+                        let _ = tx.send(());
+                    });
+                }
             }
             Action::RemoveKey => {
-                match api_key::delete_gemini_key() {
-                    Ok(()) => api_key::show_message(
-                        "stt-md",
-                        "Listo: la API key se borró del Llavero. Las reuniones se van a resumir con el modelo local.",
-                    ),
+                let name = key_backend(&cfg).and_then(|b| b.key_name().map(str::to_string));
+                match api_key::delete_key(name.as_deref().unwrap_or_default()) {
+                    Ok(()) => api_key::show_message("stt-md", "Listo: la API key se borró del Llavero."),
                     Err(e) => api_key::show_message("stt-md", &format!("No se pudo borrar: {e:#}")),
                 }
                 self.refresh_summary_items();
@@ -1672,6 +1705,7 @@ impl App {
             summary: self.summary_text.clone(),
             spend: self.spend_text.clone(),
             has_key: self.has_key,
+            key_provider: self.key_provider.clone(),
             recordings: self.recordings_text.clone(),
             level: active.map_or(0.0, |a| a.session.mic_level()),
             pill: cfg.recording_pill,
@@ -1715,21 +1749,33 @@ impl App {
 
     fn refresh_summary_items(&mut self) {
         let cfg = self.config();
-        let has_key = api_key::gemini_key().is_some();
-        let chain = cfg.summary_models();
-        let uses_gemini = chain.first().is_some_and(|m| m.starts_with("gemini-"));
-        self.summary_text = match (uses_gemini, has_key) {
-            (true, true) => format!("Resumen: {} (respaldo local)", chain[0]),
-            (true, false) => format!("Resumen: local, falta la API key de {}", chain[0]),
-            (false, _) => format!("Resumen: local ({})", cfg.ollama_model),
+        let chain = cfg.summary_chain();
+        let key_backend = key_backend(&cfg);
+        let has_key = key_backend.as_ref().and_then(|b| b.key_name()).is_some_and(|n| api_key::key_for(n).is_some());
+        self.key_provider = key_backend.as_ref().map(Backend::provider_label).unwrap_or_default();
+        self.summary_text = match (&cfg.llm, chain.first()) {
+            // `[llm]`: the model and where it runs, and what backs it up.
+            (Some(_), Some(first)) => {
+                let backup = chain.get(1).map(|b| format!(" (respaldo: {})", b.model())).unwrap_or_default();
+                let missing = first.key_name().is_some_and(|n| api_key::key_for(n).is_none());
+                match missing {
+                    true => format!("Resumen: {} — falta la API key de {}", first.model(), first.provider_label()),
+                    false => format!("Resumen: {} · {}{backup}", first.model(), first.provider_label()),
+                }
+            }
+            (_, Some(Backend::Gemini { model })) if has_key => format!("Resumen: {model} (respaldo local)"),
+            (_, Some(Backend::Gemini { model })) => format!("Resumen: local, falta la API key de {model}"),
+            _ => format!("Resumen: local ({})", cfg.ollama_model),
         };
         self.has_key = has_key;
         self.menu.summarizer.set_text(&self.summary_text);
+        let provider = if self.key_provider.is_empty() { "Gemini" } else { &self.key_provider };
         self.menu.key.set_text(if has_key {
-            "Cambiar API key de Gemini…"
+            format!("Cambiar API key de {provider}…")
         } else {
-            "Configurar API key de Gemini…"
+            format!("Configurar API key de {provider}…")
         });
+        self.menu.remove_key.set_text(format!("Quitar API key de {provider}"));
         self.menu.remove_key.set_enabled(has_key);
         self.refresh_spend_item();
     }
