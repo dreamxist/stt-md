@@ -256,6 +256,11 @@ impl Dictation {
         let before = self.phase;
         if cfg.dictation.enabled {
             self.ensure_tap(cfg);
+        } else if self.active.is_some() {
+            // Turned off mid-dictation: the keys are ignored from now on, so
+            // nothing else would ever close the microphone.
+            self.shortcut.reset();
+            self.act(Action::Cancel, cfg);
         }
         while let Ok((key, at)) = self.key_rx.try_recv() {
             if !cfg.dictation.enabled {
