@@ -137,7 +137,9 @@ pub fn generate_quick(
             if reply.thought_tokens > 0 {
                 openai::remember_reasoned(model);
             }
-            return Ok(openai::Answer { text: reply.text, reasoned: reply.thought_tokens > 0, thinking: level.word() });
+            let text = openai::strip_thinking(&reply.text);
+            anyhow::ensure!(!text.is_empty(), "{model} returned only reasoning, no answer");
+            return Ok(openai::Answer { text, reasoned: reply.thought_tokens > 0, thinking: level.word() });
         }
         Backend::Ollama { url, model } => ollama::generate(prompt, model, url, false, timeout)?,
     };

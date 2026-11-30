@@ -195,9 +195,11 @@ fn post(prompt: &str, model: &str, json: bool, quick: Option<Quick>, timeout: Du
 
 fn finish(model: &str, status: reqwest::StatusCode, text: &str) -> Result<Reply> {
     anyhow::ensure!(status.is_success(), "gemini returned {status}: {text}");
-    let reply = parse(text)?;
-    crate::usage::record(model, reply.prompt_tokens, reply.output_tokens + reply.thought_tokens);
-    Ok(reply)
+    // Before the answer is judged: one cut off by the ceiling is billed too.
+    if let Some(u) = serde_json::from_str::<Response>(text).ok().and_then(|r| r.usage_metadata) {
+        crate::usage::record(model, u.prompt_token_count, u.candidates_token_count + u.thoughts_token_count);
+    }
+    parse(text)
 }
 
 /// The prompt in, the model's text out; with `json`, a JSON document.
