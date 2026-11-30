@@ -18,11 +18,12 @@ use tao::window::{Theme, Window, WindowBuilder, WindowId};
 use wry::http::Request;
 use wry::{WebView, WebViewBuilder};
 
-use stt_md::dictation::history::Entry as Dictation;
+use stt_md::dictation::history::{Entry as Dictation, ModelStat};
 use stt_md::dictation::macos::Permission;
 use stt_md::history::HistoryEntry;
 use stt_md::jobs::Job;
 use stt_md::library::{self, Recording};
+use stt_md::llm::models::{Model, Preset};
 use stt_md::paths;
 use stt_md::recording::CaptureMode;
 use stt_md::usage::month_short_es;
@@ -93,6 +94,13 @@ pub enum UiCommand {
     DictationMode(String),
     /// Open the pane of System Settings that grants a permission.
     Permission(Permission),
+    /// Clean the dictations with this model of this preset from now on.
+    DictationLlm(Preset, String),
+    /// Paste the API key of the provider that cleans the dictations.
+    DictationKey,
+    DictationRemoveKey,
+    /// Send a sample through the cleanup and show the answer and its time.
+    DictationTest,
 }
 
 impl UiCommand {
@@ -117,6 +125,13 @@ impl UiCommand {
             ("log", None) => Self::OpenLog,
             ("recordings", None) => Self::ShowRecordings,
             ("key", None) => Self::ConfigureKey,
+            ("dictation_llm", Some(choice)) => {
+                let (preset, model) = stt_md::llm::models::parse_choice(choice)?;
+                Self::DictationLlm(preset, model)
+            }
+            ("dictation_key", None) => Self::DictationKey,
+            ("dictation_remove_key", None) => Self::DictationRemoveKey,
+            ("dictation_test", None) => Self::DictationTest,
             ("remove_key", None) => Self::RemoveKey,
             ("close", None) => Self::Close,
             ("quit", None) => Self::Quit,
@@ -148,7 +163,14 @@ impl UiCommand {
             Self::RecordingNote(i) => Action::OpenNote(recordings.get(i)?.note.clone()?),
             Self::Ready | Self::Close | Self::Drag => return None,
             // About dictation, which the menu knows nothing of.
-            Self::DictationCopy(_) | Self::DictationPaste(_) | Self::DictationMode(_) | Self::Permission(_) => {
+            Self::DictationCopy(_)
+            | Self::DictationPaste(_)
+            | Self::DictationMode(_)
+            | Self::Permission(_)
+            | Self::DictationLlm(..)
+            | Self::DictationKey
+            | Self::DictationRemoveKey
+            | Self::DictationTest => {
                 return None;
             }
             Self::Show => Action::ShowWindow,
@@ -222,6 +244,75 @@ pub struct PageDictation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_missing: Option<String>,
     pub keep_audio_days: u32,
+    pub llm: PageDictationLlm,
+}
+
+/// The model that cleans the dictations, and what the window needs to
+/// change it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PageDictationLlm {
+    /// "Gemini", "openrouter.ai": where the model runs. Empty when no model
+    /// is configured at all.
+    pub provider: String,
+    pub model: String,
+    /// The preset in use, when it is one: "gemini" or "openrouter".
+    pub preset: Option<&'static str>,
+    /// Whether `[dictation.llm]` is in the config. Without it dictation
+    /// uses the model that summarizes the meetings.
+    pub own: bool,
+    pub takes_key: bool,
+    pub has_key: bool,
+    /// The model reasons before it answers and cannot be told not to.
+    pub slow: bool,
+    pub presets: Vec<PagePreset>,
+    /// OpenRouter's models worth offering; empty until its list is read,
+    /// and for good when it cannot be.
+    pub models: Vec<Model>,
+    /// The list could not be read: only the text field is left.
+    pub models_failed: bool,
+    pub stats: Vec<PageModelStat>,
+    pub test: Option<PageTest>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PagePreset {
+    pub word: &'static str,
+    pub label: &'static str,
+    /// The model the field starts with; empty when one has to be picked.
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PageModelStat {
+    pub model: String,
+    pub count: usize,
+    /// "1,2 s"
+    pub median: String,
+}
+
+impl From<&ModelStat> for PageModelStat {
+    fn from(stat: &ModelStat) -> Self {
+        Self { model: stat.model.clone(), count: stat.count, median: seconds_es(stat.median_ms) }
+    }
+}
+
+/// The last «Probar», or the one under way.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PageTest {
+    pub running: bool,
+    pub model: String,
+    /// "1,2 s"
+    pub took: String,
+    pub text: String,
+    pub error: String,
+    pub reasoned: bool,
+    /// What the model was told about thinking: "off", "minimal", "low"…
+    pub thinking: &'static str,
+}
+
+/// "1,2 s": a time short enough that tenths matter, as it is written here.
+pub fn seconds_es(ms: u64) -> String {
+    format!("{:.1} s", ms as f64 / 1000.0).replace('.', ",")
 }
 
 /// "ok", "falta" or "sin_pedir" for each permission.
@@ -246,6 +337,9 @@ pub struct PageDictationRow {
     pub duration: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// "1,2 s": how long that model took.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub polish: Option<String>,
     pub pasted: bool,
 }
 
@@ -260,6 +354,7 @@ impl From<&Dictation> for PageDictationRow {
             app: entry.app.clone(),
             duration: duration_es(entry.duration_ms.div_ceil(1000)),
             model: entry.model.clone(),
+            polish: entry.polish_ms.filter(|_| entry.model.is_some()).map(seconds_es),
             pasted: entry.pasted,
         }
     }
@@ -961,6 +1056,23 @@ mod tests {
                 model: "modelo.bin".to_string(),
                 model_missing: Some("otro.bin".to_string()),
                 keep_audio_days: 7,
+                llm: PageDictationLlm {
+                    provider: "openrouter.ai".to_string(),
+                    model: "maker/modelo".to_string(),
+                    preset: Some("openrouter"),
+                    own: true,
+                    takes_key: true,
+                    has_key: false,
+                    slow: true,
+                    presets: vec![PagePreset { word: "gemini", label: "Gemini Flash", model: "gemini-de-prueba".to_string() }],
+                    models: stt_md::llm::models::parse_models(
+                        r#"{"data":[{"id":"qwen/prueba","name":"Prueba","architecture":{"output_modalities":["text"]}}]}"#,
+                    )
+                    .unwrap(),
+                    models_failed: false,
+                    stats: vec![PageModelStat { model: "maker/modelo".to_string(), count: 3, median: "1,2 s".to_string() }],
+                    test: Some(PageTest { model: "maker/modelo".to_string(), took: "0,9 s".to_string(), ..PageTest::default() }),
+                },
             },
             permissions: PagePermissions { mic: "ok", accessibility: "falta", input: "sin_pedir" },
         }
@@ -979,6 +1091,7 @@ mod tests {
             duration_ms: 31_200,
             audio: None,
             model: Some("modelo-de-prueba".to_string()),
+            polish_ms: Some(1234),
             pasted: true,
         }
     }
@@ -993,22 +1106,37 @@ mod tests {
                 {
                     "id": "2026-11-10-170900-000", "when": when_es(entries[0].at, Local::now().year()),
                     "text": "Hola, ¿cómo estás?", "raw": "eh hola cómo estás", "mode": "super", "app": "Notas",
-                    "duration": "32 s", "model": "modelo-de-prueba", "pasted": true,
+                    "duration": "32 s", "model": "modelo-de-prueba", "polish": "1,2 s", "pasted": true,
                 },
                 // The cleanup changed nothing: the raw text is not sent twice.
                 {
                     "id": "2026-11-10-170500-000", "when": when_es(entries[1].at, Local::now().year()),
                     "text": "Listo.", "mode": "super", "app": "Notas",
-                    "duration": "32 s", "model": "modelo-de-prueba", "pasted": true,
+                    "duration": "32 s", "model": "modelo-de-prueba", "polish": "1,2 s", "pasted": true,
                 },
             ])
         );
-        for key in ["id", "when", "text", "raw", "mode", "app", "duration", "model", "pasted"] {
+        for key in ["id", "when", "text", "raw", "mode", "app", "duration", "model", "polish", "pasted"] {
             assert!(PAGE.contains(&format!("d.{key}")), "the page never reads «{key}» of a dictation");
         }
-        for key in ["enabled", "key", "mode", "modes", "vocabulary", "replacements", "model", "model_missing", "keep_audio_days"] {
+        for key in ["enabled", "key", "mode", "modes", "vocabulary", "replacements", "model", "model_missing", "keep_audio_days", "llm"] {
             assert!(PAGE.contains(&format!("d.{key}")), "the page never reads «{key}» of the dictation settings");
         }
+        let state = serde_json::to_value(sample_state()).unwrap();
+        for key in state["dictation"]["llm"].as_object().unwrap().keys() {
+            assert!(PAGE.contains(&format!("m.{key}")), "the page never reads «{key}» of the dictation model");
+        }
+        for key in state["dictation"]["llm"]["test"].as_object().unwrap().keys() {
+            assert!(PAGE.contains(&format!("t.{key}")), "the page never reads «{key}» of the model test");
+        }
+        assert_eq!(seconds_es(1234), "1,2 s");
+        assert_eq!(seconds_es(80), "0,1 s");
+        assert_eq!(
+            UiCommand::parse("dictation_llm:openrouter|maker/modelo"),
+            Some(UiCommand::DictationLlm(Preset::OpenRouter, "maker/modelo".to_string()))
+        );
+        assert_eq!(UiCommand::parse("dictation_llm:openrouter|a b"), None);
+        assert_eq!(UiCommand::parse("dictation_test"), Some(UiCommand::DictationTest));
         // Only the newest rows travel.
         let many: Vec<Dictation> = (0..DICTATION_ROWS + 5).map(|_| dictation(1, "a", "a")).collect();
         let json: serde_json::Value = serde_json::from_str(&dictations_json(&many)).unwrap();
@@ -1430,7 +1558,7 @@ mod tests {
     fn the_page_answers_with_words_the_parser_knows() {
         for word in [
             "ready", "toggle", "notes_folder", "config", "log", "recordings", "key", "remove_key", "close",
-            "quit", "drag",
+            "quit", "drag", "dictation_key", "dictation_remove_key", "dictation_test",
             "note:", "note_folder:", "note_recording:", "recording:", "recording_note:", "retry:",
         ] {
             // Sent from a script, or named by the button that sends it.

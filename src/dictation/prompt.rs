@@ -161,6 +161,19 @@ pub fn polish_prompt(instructions: Option<&str>, raw: &str, context: &AppContext
 /// cleaned dictation — empty, or several times longer than what was said,
 /// which is a model answering the dictation instead of cleaning it — and
 /// the raw transcript should be used.
+/// The most tokens a cleanup may produce, thinking included: a floor for
+/// what little thinking cannot be switched off, plus two per character
+/// dictated. Spanish runs near four characters a token, so that is about
+/// eight times the dictation, which a cleanup, never longer than what was
+/// said, cannot need; it only stops a model that has started to ramble.
+pub fn output_cap(raw: &str) -> u32 {
+    const FLOOR: u32 = 768;
+    const PER_CHAR: u32 = 2;
+    const CEILING: u32 = 16_384;
+    let chars = u32::try_from(raw.chars().count()).unwrap_or(u32::MAX);
+    FLOOR.saturating_add(chars.saturating_mul(PER_CHAR)).min(CEILING)
+}
+
 pub fn clean_reply(reply: &str, raw: &str) -> Option<String> {
     let mut text = reply.trim();
     if let Some(inner) = text.strip_prefix("```") {
@@ -299,5 +312,14 @@ mod tests {
         assert_eq!(clean_reply(&essay, "cuál es la capital de chile"), None);
         // Shorter is fine: filler was removed.
         assert!(clean_reply("Sí.", "eh mmm sí sí o sea sí").is_some());
+    }
+
+    #[test]
+    fn the_output_ceiling_grows_with_the_dictation() {
+        assert_eq!(output_cap(""), 768);
+        // Characters, not bytes: accents do not double it.
+        assert_eq!(output_cap("ñandú"), 778);
+        assert_eq!(output_cap(&"a".repeat(1000)), 2768);
+        assert_eq!(output_cap(&"a".repeat(100_000)), 16_384);
     }
 }

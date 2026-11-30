@@ -33,11 +33,13 @@ use tray_icon::TrayIcon;
 use app::icon;
 use app::menu::{pretty_hotkey, Action, AppMenu, RECENT_NOTES};
 use app::window::{
-    dictations_json, AppWindow, Library, PageDictation, PageFailed, PagePermissions, PageState, Pill, UiCommand,
+    dictations_json, seconds_es, AppWindow, Library, PageDictation, PageDictationLlm, PageFailed, PageModelStat,
+    PagePermissions, PagePreset, PageState, PageTest, Pill, UiCommand,
 };
 use app_state::AppState;
 use config::{Config, OutputMode};
 use jobs::{Job, JobEvent, JobStatus, SharedConfig};
+use stt_md::llm::models::{self, Model, Preset, Reasons};
 use stt_md::llm::Backend;
 use pipeline::{RecordingInput, Stage};
 use recording::{CaptureMode, RecordingSession};
@@ -297,6 +299,59 @@ fn configure_key(backend: &Backend) {
     }
 }
 
+/// What the threads behind the dictation-model buttons send back.
+enum LlmNews {
+    /// OpenRouter's list, or why it could not be read.
+    Models(Result<Vec<Model>, String>),
+    Tested(PageTest),
+}
+
+/// How long OpenRouter's list is good for, and how soon a failed read is
+/// tried again.
+const MODELS_FRESH: Duration = Duration::from_secs(3600);
+const MODELS_RETRY: Duration = Duration::from_secs(60);
+/// The list is a convenience: the window does not wait long for it.
+const MODELS_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// What «Probar» sends through the cleanup: a dictation with the filler, the
+/// repetition and the false start a real one has.
+const TEST_DICTATION: &str = "eh bueno entonces mañana a las diez nos juntamos no perdón a las once \
+para revisar el el informe y este ver qué falta ya";
+
+/// Cleans the sample with the first model of the chain, timing it.
+fn test_dictation_model(cfg: &Config, backend: &Backend, instructions: Option<&str>) -> PageTest {
+    use dictation::{polish, prompt};
+    let context = prompt::AppContext { app: "Notas".to_string(), ..prompt::AppContext::default() };
+    let request = prompt::polish_prompt(instructions, TEST_DICTATION, &context, &cfg.dictation.vocabulary);
+    let asked = Instant::now();
+    let answer = polish::polish_with(std::slice::from_ref(backend), cfg, &request, TEST_DICTATION);
+    let took = seconds_es(asked.elapsed().as_millis() as u64);
+    let model = backend.model().to_string();
+    let thinking = answer.as_ref().map_or("none", |polished| polished.thinking);
+    println!("[stt-md] dictation model test: llm={model} polish={took} thinking={thinking} ok={}", answer.is_ok());
+    match answer {
+        Ok(polished) => match prompt::clean_reply(&polished.text, TEST_DICTATION) {
+            Some(text) => PageTest {
+                model,
+                took,
+                text,
+                reasoned: polished.reasoned,
+                thinking: polished.thinking,
+                ..PageTest::default()
+            },
+            None => PageTest {
+                model,
+                took,
+                error: "El modelo respondió otra cosa en vez de limpiar el texto; en un dictado se pegaría la transcripción.".to_string(),
+                reasoned: polished.reasoned,
+                thinking: polished.thinking,
+                ..PageTest::default()
+            },
+        },
+        Err(error) => PageTest { model, took, error, ..PageTest::default() },
+    }
+}
+
 fn show_fatal_alert(msg: &str) {
     let script = format!(
         "display alert \"stt-md no pudo iniciar\" message \"{}\" as critical",
@@ -450,6 +505,18 @@ struct App {
     /// The history the page was last given, so `dictation_copy:<i>` finds
     /// its text.
     dictations: Vec<dictation::history::Entry>,
+    /// The first model the cleanup asks, read when the config or a key
+    /// changes: finding it out looks in the Keychain, too slow for a redraw.
+    dictation_backend: Option<Backend>,
+    dictation_has_key: bool,
+    dictation_stats: Vec<PageModelStat>,
+    dictation_test: Option<PageTest>,
+    /// OpenRouter's models, once read.
+    openrouter_models: Vec<Model>,
+    openrouter_failed: bool,
+    openrouter_asked: Option<Instant>,
+    llm_tx: Sender<LlmNews>,
+    llm_rx: Receiver<LlmNews>,
     ui_tx: Sender<String>,
     ui_rx: Receiver<String>,
     /// Wakes the loop from the page's message handler.
@@ -585,6 +652,7 @@ fn run() -> anyhow::Result<()> {
     // reports back here; menu items can only be touched from the event loop.
     let (key_tx, key_rx) = unbounded::<()>();
     let (ui_tx, ui_rx) = unbounded::<String>();
+    let (llm_tx, llm_rx) = unbounded::<LlmNews>();
     let (library_tx, library_rx) = unbounded::<(u64, Library)>();
 
     let (dictation_events_tx, dictation_events) = unbounded();
@@ -640,6 +708,15 @@ fn run() -> anyhow::Result<()> {
         dictation_announce: None,
         dictation_key: None,
         dictations: Vec::new(),
+        dictation_backend: None,
+        dictation_has_key: false,
+        dictation_stats: Vec::new(),
+        dictation_test: None,
+        openrouter_models: Vec::new(),
+        openrouter_failed: false,
+        openrouter_asked: None,
+        llm_tx,
+        llm_rx,
         library: Library::default(),
         library_tx,
         library_rx,
@@ -817,6 +894,20 @@ impl App {
         }
         while self.key_rx.try_recv().is_ok() {
             self.refresh_summary_items();
+        }
+        while let Ok(news) = self.llm_rx.try_recv() {
+            match news {
+                LlmNews::Models(Ok(models)) => {
+                    self.openrouter_models = models;
+                    self.openrouter_failed = false;
+                }
+                LlmNews::Models(Err(e)) => {
+                    eprintln!("[stt-md] OpenRouter's model list could not be read: {e}");
+                    self.openrouter_failed = self.openrouter_models.is_empty();
+                }
+                LlmNews::Tested(test) => self.dictation_test = Some(test),
+            }
+            self.last_redraw = Instant::now() - REDRAW;
         }
         while let Ok(message) = self.ui_rx.try_recv() {
             if let Some(command) = UiCommand::parse(&message)
@@ -1098,6 +1189,49 @@ impl App {
                     window.library(&self.library);
                 }
                 self.reload_dictations();
+                self.ask_openrouter_models();
+            }
+            UiCommand::DictationLlm(preset, model) => self.set_dictation_llm(preset, &model),
+            UiCommand::DictationKey => {
+                let tx = self.key_tx.clone();
+                let proxy = self.proxy.clone();
+                if let Some(backend) = self.dictation_backend.clone() {
+                    thread::spawn(move || {
+                        configure_key(&backend);
+                        let _ = tx.send(());
+                        let _ = proxy.send_event(());
+                    });
+                }
+            }
+            UiCommand::DictationRemoveKey => {
+                if let Some(name) = self.dictation_backend.as_ref().and_then(Backend::key_name) {
+                    match api_key::delete_key(name) {
+                        Ok(()) => api_key::show_message("stt-md", "Listo: la API key se borró del Llavero."),
+                        Err(e) => api_key::show_message("stt-md", &format!("No se pudo borrar: {e:#}")),
+                    }
+                }
+                self.refresh_summary_items();
+            }
+            UiCommand::DictationTest => {
+                let Some(backend) = self.dictation_backend.clone() else {
+                    return false;
+                };
+                if self.dictation_test.as_ref().is_some_and(|t| t.running) {
+                    return false;
+                }
+                self.dictation_test =
+                    Some(PageTest { running: true, model: backend.model().to_string(), ..PageTest::default() });
+                let cfg = self.config();
+                let picked = std::fs::read_to_string(paths::dictation_mode_file()).ok();
+                // The instructions of the mode in use, so the test cleans
+                // the way the next dictation will.
+                let instructions = cfg.dictation.active_mode(picked.as_deref()).1.prompt;
+                let (tx, proxy) = (self.llm_tx.clone(), self.proxy.clone());
+                thread::spawn(move || {
+                    let test = test_dictation_model(&cfg, &backend, instructions.as_deref());
+                    let _ = tx.send(LlmNews::Tested(test));
+                    let _ = proxy.send_event(());
+                });
             }
             UiCommand::DictationCopy(i) => {
                 if let Some(entry) = self.dictations.get(i) {
@@ -1728,6 +1862,92 @@ impl App {
         }
     }
 
+    /// Reads OpenRouter's public list of models on another thread, unless
+    /// the one in hand is still fresh.
+    fn ask_openrouter_models(&mut self) {
+        let wait = if self.openrouter_models.is_empty() { MODELS_RETRY } else { MODELS_FRESH };
+        if self.openrouter_asked.is_some_and(|at| at.elapsed() < wait) {
+            return;
+        }
+        self.openrouter_asked = Some(Instant::now());
+        let (tx, proxy) = (self.llm_tx.clone(), self.proxy.clone());
+        thread::spawn(move || {
+            let models = models::fetch_openrouter(MODELS_TIMEOUT).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(LlmNews::Models(models));
+            let _ = proxy.send_event(());
+        });
+    }
+
+    /// Writes the choice to `[dictation.llm]` in the config file, the same
+    /// place a hand edit would go, and takes it up at once.
+    fn set_dictation_llm(&mut self, preset: Preset, model: &str) {
+        // The file itself, not a link to it: moving the new one over a
+        // link would cut the config loose from where it is really kept.
+        let path = Config::config_path();
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let written = std::fs::read_to_string(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| dictation::settings::set_llm(&text, &preset.endpoint(model)))
+            // Never leave a file the app cannot read back.
+            .and_then(|text| toml::from_str::<Config>(&text).map(|_| text).map_err(anyhow::Error::from))
+            // Whole or not at all: written beside the file and moved over
+            // it, so a write cut short cannot leave half a config.
+            .and_then(|text| {
+                let beside = path.with_extension("toml.tmp");
+                std::fs::write(&beside, text)?;
+                std::fs::rename(&beside, &path).map_err(anyhow::Error::from)
+            });
+        match written {
+            Ok(()) => {
+                println!("[stt-md] dictation model set to {model} ({})", preset.word());
+                self.dictation_test = None;
+                self.reload_config_if_changed();
+            }
+            Err(e) => {
+                eprintln!("[stt-md] could not save the dictation model: {e:#}");
+                api_key::show_message("stt-md", &format!("No se pudo guardar el modelo en config.toml: {e:#}"));
+            }
+        }
+    }
+
+    fn page_dictation_llm(&self, cfg: &Config) -> PageDictationLlm {
+        let backend = self.dictation_backend.as_ref();
+        let model = backend.map(Backend::model).unwrap_or_default();
+        let on_openrouter =
+            matches!(backend, Some(Backend::OpenAi { base_url, .. }) if stt_md::llm::openai::takes_reasoning(base_url));
+        let preset = match backend {
+            Some(Backend::Gemini { .. }) => Some(Preset::Gemini),
+            Some(_) if on_openrouter => Some(Preset::OpenRouter),
+            _ => None,
+        };
+        let listed_slow = on_openrouter && models::reasons(&self.openrouter_models, model) == Some(Reasons::Always);
+        PageDictationLlm {
+            provider: backend.map(Backend::provider_label).unwrap_or_default(),
+            model: model.to_string(),
+            preset: preset.map(Preset::word),
+            own: cfg.dictation.llm.is_some(),
+            takes_key: backend.is_some_and(|b| b.key_name().is_some()),
+            has_key: self.dictation_has_key,
+            slow: listed_slow || stt_md::llm::openai::seen_reasoning(model),
+            presets: Preset::ALL
+                .into_iter()
+                .map(|p| PagePreset {
+                    word: p.word(),
+                    label: p.label(),
+                    model: match p {
+                        _ if preset == Some(p) => model.to_string(),
+                        Preset::Gemini => stt_md::llm::gemini::DEFAULT_MODEL.to_string(),
+                        Preset::OpenRouter => String::new(),
+                    },
+                })
+                .collect(),
+            models: models::offered(&self.openrouter_models),
+            models_failed: self.openrouter_failed,
+            stats: self.dictation_stats.clone(),
+            test: self.dictation_test.clone(),
+        }
+    }
+
     fn page_dictation(&self, cfg: &Config) -> PageDictation {
         let picked = std::fs::read_to_string(paths::dictation_mode_file()).ok();
         PageDictation {
@@ -1744,6 +1964,7 @@ impl App {
                 .unwrap_or_default(),
             model_missing: cfg.missing_dictation_model(),
             keep_audio_days: cfg.dictation.keep_audio_days,
+            llm: self.page_dictation_llm(cfg),
         }
     }
 
@@ -1754,6 +1975,10 @@ impl App {
         };
         self.dictations = self.dictation.store().load();
         window.dictations(&dictations_json(&self.dictations));
+        self.dictation_stats = dictation::history::model_stats(&self.dictations, Local::now(), 7)
+            .iter()
+            .map(PageModelStat::from)
+            .collect();
     }
 
     fn refresh_summary_items(&mut self) {
@@ -1777,6 +2002,12 @@ impl App {
             _ => format!("Resumen: local ({})", cfg.ollama_model),
         };
         self.has_key = has_key;
+        self.dictation_backend = cfg.dictation_chain().into_iter().next();
+        self.dictation_has_key = self
+            .dictation_backend
+            .as_ref()
+            .and_then(Backend::key_name)
+            .is_some_and(|name| api_key::key_for(name).is_some());
         self.menu.summarizer.set_text(&self.summary_text);
         let provider = if self.key_provider.is_empty() { "Gemini" } else { &self.key_provider };
         self.menu.key.set_text(if has_key {

@@ -34,9 +34,46 @@ pub struct Entry {
     /// The model that cleaned the text; `None` when it is the raw transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How long that model took to answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polish_ms: Option<u64>,
     /// Whether ⌘V was sent; `false` means it was left on the pasteboard.
     #[serde(default)]
     pub pasted: bool,
+}
+
+/// How one model has done at cleaning dictations lately.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ModelStat {
+    pub model: String,
+    /// Dictations it cleaned.
+    pub count: usize,
+    pub median_ms: u64,
+}
+
+/// Per model, how many dictations it cleaned in the `days` before `now`
+/// and the median time it took, fastest first. Dictations from before the
+/// time was recorded are left out: they would count without a time.
+pub fn model_stats(entries: &[Entry], now: DateTime<Local>, days: i64) -> Vec<ModelStat> {
+    let since = now - chrono::Duration::days(days);
+    let mut times: std::collections::BTreeMap<&str, Vec<u64>> = std::collections::BTreeMap::new();
+    for entry in entries.iter().filter(|e| e.at > since && e.at <= now) {
+        if let (Some(model), Some(ms)) = (&entry.model, entry.polish_ms) {
+            times.entry(model).or_default().push(ms);
+        }
+    }
+    let mut stats: Vec<ModelStat> = times
+        .into_iter()
+        .map(|(model, mut ms)| {
+            ms.sort_unstable();
+            let mid = ms.len() / 2;
+            // An even count has two in the middle: their mean.
+            let median_ms = if ms.len() % 2 == 1 { ms[mid] } else { (ms[mid - 1] + ms[mid]) / 2 };
+            ModelStat { model: model.to_string(), count: ms.len(), median_ms }
+        })
+        .collect();
+    stats.sort_by(|a, b| a.median_ms.cmp(&b.median_ms).then_with(|| a.model.cmp(&b.model)));
+    stats
 }
 
 /// "2026-11-10-170500-123": sorts by time and names the audio file.
@@ -138,6 +175,7 @@ mod tests {
             duration_ms: 31_200,
             audio: None,
             model: Some("modelo-de-prueba".to_string()),
+            polish_ms: Some(900),
             pasted: true,
         }
     }
@@ -224,5 +262,52 @@ mod tests {
         assert_eq!(store.sweep_audio(7, later), 0);
         assert_eq!(Store::new(temp("none")).sweep_audio(7, later), 0);
         let _ = std::fs::remove_dir_all(&store.dir);
+    }
+
+    fn polished(days_ago: i64, model: Option<&str>, ms: Option<u64>) -> Entry {
+        let now = Local.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+        Entry {
+            at: now - chrono::Duration::days(days_ago) - chrono::Duration::minutes(1),
+            model: model.map(str::to_string),
+            polish_ms: ms,
+            ..entry(0, "Hola")
+        }
+    }
+
+    #[test]
+    fn the_summary_is_the_median_and_the_count_per_model_fastest_first() {
+        let now = Local.with_ymd_and_hms(2026, 11, 20, 12, 0, 0).unwrap();
+        let entries = vec![
+            polished(0, Some("lento"), Some(3000)),
+            polished(1, Some("lento"), Some(5000)),
+            polished(2, Some("lento"), Some(4000)),
+            polished(0, Some("rapido"), Some(700)),
+            polished(3, Some("rapido"), Some(900)),
+            // One slow answer does not move a median the way it moves a mean.
+            polished(4, Some("rapido"), Some(9000)),
+            polished(5, Some("rapido"), Some(800)),
+            // Out: older than a week, raw text, and no time recorded.
+            polished(7, Some("rapido"), Some(100)),
+            polished(30, Some("viejo"), Some(100)),
+            polished(0, None, None),
+            polished(0, Some("sin-tiempo"), None),
+        ];
+        assert_eq!(
+            model_stats(&entries, now, 7),
+            vec![
+                ModelStat { model: "rapido".into(), count: 4, median_ms: 850 },
+                ModelStat { model: "lento".into(), count: 3, median_ms: 4000 },
+            ]
+        );
+        assert!(model_stats(&[], now, 7).is_empty());
+        assert_eq!(model_stats(&entries, now, 60).len(), 3);
+    }
+
+    #[test]
+    fn an_entry_written_before_the_polish_time_existed_still_loads() {
+        let line = r#"{"id":"2026-11-10-170500-000","at":"2026-11-10T17:05:00-03:00","text":"Hola.","raw":"hola",
+            "mode":"super","duration_ms":1000,"model":"modelo-de-prueba","pasted":true}"#;
+        let entry: Entry = serde_json::from_str(line).unwrap();
+        assert_eq!((entry.model.as_deref(), entry.polish_ms), (Some("modelo-de-prueba"), None));
     }
 }

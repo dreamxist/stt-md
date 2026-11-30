@@ -1,5 +1,6 @@
 pub mod gemini;
 pub mod ollama;
+pub mod models;
 pub mod openai;
 pub mod prompts;
 pub mod provider;
@@ -91,15 +92,65 @@ pub fn generate(backend: &Backend, prompt: &str, json: bool, timeout: Duration) 
     match backend {
         Backend::Gemini { model } => gemini::generate(prompt, model, json, timeout),
         Backend::Ollama { url, model } => ollama::generate(prompt, model, url, json, timeout),
-        Backend::OpenAi { name, base_url, model } => {
-            let key = backend.key_name().and_then(crate::api_key::key_for);
-            anyhow::ensure!(
-                key.is_some() || backend.key_name().is_none(),
-                "no hay API key guardada para {name}: agrégala desde la ventana de stt-md"
-            );
+        Backend::OpenAi { base_url, model, .. } => {
+            let key = key_of(backend)?;
             openai::chat(base_url, key.as_deref(), model, prompt, json, timeout)
         }
     }
+}
+
+/// The saved key of a backend that takes one; an error when it is missing.
+fn key_of(backend: &Backend) -> anyhow::Result<Option<String>> {
+    let key = backend.key_name().and_then(crate::api_key::key_for);
+    anyhow::ensure!(
+        key.is_some() || backend.key_name().is_none(),
+        "no hay API key guardada para {}: agrégala desde la ventana de stt-md",
+        backend.provider_label()
+    );
+    Ok(key)
+}
+
+/// Asks one model for the cleanup of a dictation: plain text, with no
+/// reasoning where the provider can be told so (the least of it where it
+/// cannot be switched off), a ceiling on the output where the provider
+/// has one, and whatever thinking still came back taken out of the answer.
+pub fn generate_quick(
+    backend: &Backend,
+    prompt: &str,
+    max_output_tokens: u32,
+    timeout: Duration,
+) -> anyhow::Result<openai::Answer> {
+    let text = match backend {
+        Backend::OpenAi { base_url, model, .. } => {
+            let key = key_of(backend)?;
+            return openai::chat_with(base_url, key.as_deref(), model, prompt, false, openai::Thinking::Off, timeout);
+        }
+        Backend::Gemini { model } => {
+            let (reply, level) = gemini::generate_quick(prompt, model, max_output_tokens, timeout)?;
+            println!(
+                "[stt-md] gemini dictation: llm={model} thinking={} tokens_in={} tokens_out={} tokens_thinking={} cap={max_output_tokens}",
+                level.word(),
+                reply.prompt_tokens,
+                reply.output_tokens,
+                reply.thought_tokens,
+            );
+            if reply.thought_tokens > 0 {
+                openai::remember_reasoned(model);
+            }
+            let text = openai::strip_thinking(&reply.text);
+            anyhow::ensure!(!text.is_empty(), "{model} returned only reasoning, no answer");
+            return Ok(openai::Answer { text, reasoned: reply.thought_tokens > 0, thinking: level.word() });
+        }
+        Backend::Ollama { url, model } => ollama::generate(prompt, model, url, false, timeout)?,
+    };
+    // Local models are the ones that think inside the answer.
+    let clean = openai::strip_thinking(&text);
+    anyhow::ensure!(!clean.is_empty(), "{} returned only reasoning, no answer", backend.model());
+    let reasoned = clean.len() != text.trim().len();
+    if reasoned {
+        openai::remember_reasoned(backend.model());
+    }
+    Ok(openai::Answer { reasoned, text: clean, thinking: "default" })
 }
 
 impl MeetingSummary {

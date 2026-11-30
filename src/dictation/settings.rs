@@ -2,7 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use toml_edit::{Document, Item, Table};
+
+use crate::llm::provider::{Endpoint, LlmConfig, ProviderKind};
 
 pub const MODE_SUPER: &str = "super";
 pub const MODE_VOZ: &str = "voz";
@@ -59,7 +63,8 @@ pub struct DictationConfig {
     /// Days the audio of each dictation is kept next to the history. 0 keeps
     /// no audio at all.
     pub keep_audio_days: u32,
-    /// Model for the cleanup pass; `None` uses the summarizer's.
+    /// Model for the cleanup pass; `None` uses the summarizer's. Not read
+    /// when `[dictation.llm]` is there, which names its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub llm_model: Option<String>,
     /// How long the cleanup may take before the next model, and in the end
@@ -78,6 +83,52 @@ pub struct DictationConfig {
     pub vocabulary: Vec<String>,
     pub replacements: Vec<Replacement>,
     pub modes: BTreeMap<String, ModeConfig>,
+    /// The model that cleans dictations, when it is not the one that
+    /// summarizes meetings: same shape as the top-level `[llm]`, read only
+    /// by dictation. Absent, dictation follows `[llm]` and the older keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm: Option<LlmConfig>,
+}
+
+/// Writes `endpoint` as the `[dictation.llm]` table of `config`, keeping
+/// the comments, everything else in the file and the table's own fallback.
+pub fn set_llm(config: &str, endpoint: &Endpoint) -> Result<String> {
+    let mut doc: Document = config.parse().context("config.toml no se pudo leer")?;
+    if !doc.contains_key("dictation") {
+        doc["dictation"] = Item::Table(Table::new());
+    }
+    let dictation = doc["dictation"].as_table_mut().context("«dictation» no es una tabla")?;
+    if !dictation.get("llm").is_some_and(Item::is_table_like) {
+        dictation["llm"] = Item::Table(Table::new());
+    }
+    // Table-like: written inline (`llm = { … }`) it is edited in place too.
+    let llm = dictation["llm"].as_table_like_mut().context("«dictation.llm» no es una tabla")?;
+    let text = |llm: &dyn toml_edit::TableLike, key: &str| {
+        llm.get(key).and_then(Item::as_str).map(|s| s.trim().trim_end_matches('/').to_string())
+    };
+    // A name given by hand says where this provider's key is kept: it
+    // stays while the provider does.
+    let same_provider = text(llm, "base_url") == endpoint.base_url.as_deref().map(|u| u.trim_end_matches('/').to_string());
+    llm.insert(
+        "provider",
+        toml_edit::value(match endpoint.provider {
+            ProviderKind::Gemini => "gemini",
+            ProviderKind::OpenaiCompatible => "openai_compatible",
+        }),
+    );
+    llm.insert("model", toml_edit::value(endpoint.model.as_str()));
+    for (key, value, keep) in [("base_url", &endpoint.base_url, false), ("name", &endpoint.name, same_provider)] {
+        match value {
+            Some(value) => {
+                llm.insert(key, toml_edit::value(value.as_str()));
+            }
+            None if keep => {}
+            None => {
+                llm.remove(key);
+            }
+        }
+    }
+    Ok(doc.to_string())
 }
 
 fn builtin_mode(name: &str) -> Option<ModeConfig> {
@@ -111,6 +162,7 @@ impl Default for DictationConfig {
                 .into_iter()
                 .filter_map(|name| Some((name.to_string(), builtin_mode(name)?)))
                 .collect(),
+            llm: None,
         }
     }
 }
@@ -228,5 +280,68 @@ with = "Zorzal"
         let cfg = DictationConfig::default();
         let text = toml::to_string_pretty(&Out { dictation: &cfg }).unwrap();
         assert_eq!(parse(&text), cfg);
+    }
+
+    #[test]
+    fn choosing_a_model_writes_the_dictation_llm_table_and_nothing_else() {
+        let before = r#"# mi configuración
+whisper_language = "es"
+
+[llm]
+provider = "gemini"
+model = "gemini-de-prueba"
+
+[dictation]
+# la tecla
+key = "right_cmd"
+vocabulary = ["Zorzal"]
+"#;
+        let router = Endpoint {
+            provider: ProviderKind::OpenaiCompatible,
+            base_url: Some("https://openrouter.ai/api/v1".into()),
+            model: "maker/modelo".into(),
+            name: None,
+        };
+        let after = set_llm(before, &router).unwrap();
+        assert!(after.starts_with(before.trim_end()), "{after}");
+        assert!(after.contains("# la tecla"));
+        #[derive(Deserialize)]
+        struct File {
+            llm: LlmConfig,
+            dictation: DictationConfig,
+        }
+        let file: File = toml::from_str(&after).unwrap();
+        assert_eq!(file.llm.primary.model, "gemini-de-prueba");
+        assert_eq!(file.dictation.llm.as_ref().unwrap().primary, router);
+        assert_eq!(file.dictation.vocabulary, vec!["Zorzal"]);
+
+        // Choosing again replaces it, drops what no longer applies and
+        // keeps a fallback written by hand.
+        let with_fallback = format!("{after}\n[dictation.llm.fallback]\nprovider = \"gemini\"\nmodel = \"respaldo\"\n");
+        let gemini = Endpoint { provider: ProviderKind::Gemini, base_url: None, model: "gemini-de-prueba".into(), name: None };
+        let again = set_llm(&with_fallback, &gemini).unwrap();
+        let file: File = toml::from_str(&again).unwrap();
+        let llm = file.dictation.llm.unwrap();
+        assert_eq!(llm.primary, gemini);
+        assert_eq!(llm.fallback.unwrap().model, "respaldo");
+        assert!(!again.contains("openrouter"));
+
+        // Written inline and with a name of its own: the fallback stays,
+        // and so does the name while the provider is the same one.
+        let inline = r#"[dictation]
+llm = { provider = "openai_compatible", base_url = "https://openrouter.ai/api/v1/", model = "maker/viejo", name = "mi-router", fallback = { provider = "gemini", model = "respaldo" } }
+"#;
+        let other = Endpoint { model: "maker/nuevo".into(), ..router.clone() };
+        let file: File = toml::from_str(&format!("[llm]\nprovider = \"gemini\"\nmodel = \"x\"\n{}", set_llm(inline, &other).unwrap())).unwrap();
+        let llm = file.dictation.llm.unwrap();
+        assert_eq!((llm.primary.model.as_str(), llm.primary.name.as_deref()), ("maker/nuevo", Some("mi-router")));
+        assert_eq!(llm.fallback.unwrap().model, "respaldo");
+        let moved = set_llm(inline, &gemini).unwrap();
+        assert!(!moved.contains("mi-router") && moved.contains("respaldo"), "{moved}");
+
+        // A file with no [dictation] at all, and one that is not TOML.
+        let fresh = set_llm("whisper_language = \"es\"\n", &gemini).unwrap();
+        assert!(fresh.contains("[dictation.llm]"), "{fresh}");
+        assert!(set_llm("esto no es = = toml", &gemini).is_err());
     }
 }

@@ -218,13 +218,17 @@ impl Config {
         }
     }
 
-    /// Models to try for the dictation cleanup: the summary's, with
+    /// Models to try for the dictation cleanup. `[dictation.llm]` when it
+    /// is there, and nothing else; otherwise the summary's, with
     /// `dictation.llm_model` in place of the first one's model when set.
     pub fn dictation_chain(&self) -> Vec<Backend> {
         self.dictation_chain_given(crate::api_key::gemini_key().is_some())
     }
 
     fn dictation_chain_given(&self, has_gemini_key: bool) -> Vec<Backend> {
+        if let Some(llm) = &self.dictation.llm {
+            return llm.chain();
+        }
         let mut chain = self.summary_chain_given(has_gemini_key);
         if let Some(model) = self.dictation.llm_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             match (&self.llm, chain.first()) {
@@ -401,6 +405,66 @@ llm_model = "proveedor/modelo-rapido"
         // And the table survives being written back.
         let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(back.llm, cfg.llm);
+    }
+
+    #[test]
+    fn dictation_llm_wins_over_llm_which_wins_over_the_old_keys() {
+        const OLD: &str = r#"
+summary_model = "gemini-de-reuniones"
+ollama_model = "local-de-prueba"
+ollama_url = "http://localhost:11434"
+whisper_language = "es"
+whisper_model_filename = "ggml-large-v3-turbo.bin"
+"#;
+        const LLM: &str = r#"
+[llm]
+provider = "gemini"
+model = "gemini-de-llm"
+"#;
+        const DICTATION: &str = r#"
+[dictation]
+llm_model = "no-se-usa"
+
+[dictation.llm]
+provider = "openai_compatible"
+base_url = "https://openrouter.ai/api/v1"
+model = "maker/modelo-rapido"
+
+[dictation.llm.fallback]
+provider = "gemini"
+model = "gemini-de-respaldo"
+"#;
+        let load = |parts: &[&str]| -> Config { toml::from_str(&parts.concat()).unwrap() };
+
+        // Only the old keys: dictation follows them.
+        let old = load(&[OLD]);
+        assert_eq!(models(&old.dictation_chain_given(true)), vec!["gemini-de-reuniones", "local-de-prueba"]);
+
+        // `[llm]` over the old keys, for both.
+        let llm = load(&[OLD, LLM]);
+        assert_eq!(models(&llm.dictation_chain_given(true)), vec!["gemini-de-llm"]);
+        assert_eq!(models(&llm.summary_chain_given(true)), vec!["gemini-de-llm"]);
+
+        // `[dictation.llm]` over `[llm]`, and over the old keys alone; it
+        // carries its own model and fallback, with or without a Gemini key.
+        for cfg in [load(&[OLD, LLM, DICTATION]), load(&[OLD, DICTATION])] {
+            for has_key in [true, false] {
+                let chain = cfg.dictation_chain_given(has_key);
+                assert_eq!(models(&chain), vec!["maker/modelo-rapido", "gemini-de-respaldo"]);
+                assert_eq!(chain[0].key_name(), Some("openrouter.ai"));
+            }
+        }
+
+        // Meetings never read it.
+        let both = load(&[OLD, LLM, DICTATION]);
+        assert_eq!(models(&both.summary_chain_given(true)), vec!["gemini-de-llm"]);
+        let legacy = load(&[OLD, DICTATION]);
+        assert_eq!(models(&legacy.summary_chain_given(true)), vec!["gemini-de-reuniones", "local-de-prueba"]);
+
+        // And it survives being written back.
+        let back: Config = toml::from_str(&toml::to_string_pretty(&both).unwrap()).unwrap();
+        assert_eq!(back.dictation.llm, both.dictation.llm);
+        assert_eq!(back.llm, both.llm);
     }
 
     #[test]
