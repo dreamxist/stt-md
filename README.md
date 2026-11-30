@@ -102,7 +102,7 @@ Cada dictado queda en el historial (`dictation/history.jsonl` en la carpeta de d
 Cada dictado deja en `stt-md.log` una línea `clave=valor` con sus tiempos (`grep "dictation timing" stt-md.log`):
 
 ```
-[stt-md] dictation timing: record=31.20s transcribe=1.84s polish=1.21s paste=0.03s total=3.10s tail_audio=9.3s tail_decode=1.80s early_pieces=1 model_load=0.00s llm=gemini-3.8-flash mode=super result=pasted app=Slack
+[stt-md] dictation timing: record=31.20s transcribe=1.84s polish=1.21s paste=0.03s total=3.10s tail_audio=9.3s tail_decode=1.80s early_pieces=1 model_load=0.00s whisper=ggml-large-v3-turbo-q5_0.bin llm=gemini-3.8-flash mode=super result=pasted app=Slack
 ```
 
 - `record`: cuánto estuvo abierto el micrófono.
@@ -145,14 +145,13 @@ prompt = "Redacta lo dictado como un correo breve y cordial, sin agregar informa
 
 - `llm_model = "…"` usa para pulir un modelo distinto del que resume las reuniones.
 - El **vocabulario** se le pasa a Whisper como prompt inicial y al modelo de lenguaje, para que escriban esos términos así.
-- El modelo de voz por defecto para dictar es `large-v3-turbo` cuantizado (unos 570 MB), más liviano que el de las reuniones:
+- El modelo de voz por defecto para dictar es `ggml-large-v3-turbo-q5_0.bin`: `large-v3-turbo` cuantizado a 5 bits (unos 570 MB, un tercio del de las reuniones). Turbo es el Whisper más rápido que todavía escribe bien el español; cuantizado carga más rápido después de descargarse por inactividad y ocupa menos memoria mientras espera. `small` y `base` son más rápidos, pero se equivocan demasiado en español como para pegar sin leer. Se descarga con:
 
   ```bash
-  curl -L -o ~/Library/Application\ Support/stt-md/models/ggml-large-v3-turbo-q5_0.bin \
-    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+  make dictation-model
   ```
 
-  Mientras ese archivo no exista, se dicta con el modelo de las reuniones.
+  Mientras ese archivo no exista, se dicta con el modelo de las reuniones; la sección «Dictado» dice cuál está en uso y si falta descargar el otro, y la línea de tiempos lo trae en `whisper=`. Para probar otro: `make dictation-model DICTATION_MODEL=ggml-small-q5_1.bin` y `whisper_model_filename` en `[dictation]`.
 
 ### Otros proveedores de modelo de lenguaje
 

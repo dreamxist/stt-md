@@ -305,7 +305,7 @@ fn finish(
     // coming up to ⌘V.
     println!(
         "[stt-md] dictation timing: record={} transcribe={} polish={} paste={} total={} tail_audio={:.1}s \
-         tail_decode={} early_pieces={} model_load={} llm={} mode={} result={} app={}",
+         tail_decode={} early_pieces={} model_load={} whisper={} llm={} mode={} result={} app={}",
         secs(spoken),
         secs(raw_after),
         secs(polish_took),
@@ -315,6 +315,7 @@ fn finish(
         secs(tail_decode),
         early_pieces,
         secs(load),
+        cfg.dictation_whisper_model_path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         llm_note,
         mode_name,
         match inserted {

@@ -10,7 +10,19 @@ TARGET_DIR := target/release
 # SIGN_IDENTITY=... or fall back to ad-hoc ("-").
 SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/ {print $$2; exit}')
 
-.PHONY: dev build install run clean check test $(TARGET_DIR)/$(BIN_NAME)
+.PHONY: dev build install run clean check test dictation-model $(TARGET_DIR)/$(BIN_NAME)
+
+# The whisper model dictation prefers (see `dictation.whisper_model_filename`).
+# Not part of `install`: it is a 570 MB download and dictation works without
+# it, on the meeting model.
+DICTATION_MODEL ?= ggml-large-v3-turbo-q5_0.bin
+MODELS_DIR := $(HOME)/Library/Application Support/stt-md/models
+
+dictation-model:
+	@mkdir -p "$(MODELS_DIR)"
+	curl -L --fail -o "$(MODELS_DIR)/$(DICTATION_MODEL).part" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$(DICTATION_MODEL)
+	@mv "$(MODELS_DIR)/$(DICTATION_MODEL).part" "$(MODELS_DIR)/$(DICTATION_MODEL)"
+	@echo "Listo: $(DICTATION_MODEL). stt-md lo usa desde el próximo dictado."
 
 dev:
 	cargo run

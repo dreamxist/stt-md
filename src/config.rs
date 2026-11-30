@@ -255,6 +255,15 @@ impl Config {
         }
     }
 
+    /// The dictation model that is configured but not on disk yet, which is
+    /// why the meeting model is standing in for it. `None` when dictation is
+    /// using its own.
+    pub fn missing_dictation_model(&self) -> Option<String> {
+        let name = &self.dictation.whisper_model_filename;
+        let own = paths::models_dir().join(name);
+        (!own.is_file() && *name != self.whisper_model_filename).then(|| name.clone())
+    }
+
     /// Checks what a recording will need before one is made: the whisper
     /// model on disk and somewhere to write the note.
     pub fn validate(&self) -> Result<()> {

@@ -217,6 +217,10 @@ pub struct PageDictation {
     pub replacements: usize,
     /// File name of the whisper model dictation is using.
     pub model: String,
+    /// The model the config asks for, when it is not downloaded and the
+    /// meeting model is standing in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_missing: Option<String>,
     pub keep_audio_days: u32,
 }
 
@@ -955,6 +959,7 @@ mod tests {
                 vocabulary: vec!["Zorzal".to_string()],
                 replacements: 2,
                 model: "modelo.bin".to_string(),
+                model_missing: Some("otro.bin".to_string()),
                 keep_audio_days: 7,
             },
             permissions: PagePermissions { mic: "ok", accessibility: "falta", input: "sin_pedir" },
@@ -1001,7 +1006,7 @@ mod tests {
         for key in ["id", "when", "text", "raw", "mode", "app", "duration", "model", "pasted"] {
             assert!(PAGE.contains(&format!("d.{key}")), "the page never reads «{key}» of a dictation");
         }
-        for key in ["enabled", "key", "mode", "modes", "vocabulary", "replacements", "model", "keep_audio_days"] {
+        for key in ["enabled", "key", "mode", "modes", "vocabulary", "replacements", "model", "model_missing", "keep_audio_days"] {
             assert!(PAGE.contains(&format!("d.{key}")), "the page never reads «{key}» of the dictation settings");
         }
         // Only the newest rows travel.

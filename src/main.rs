@@ -1742,6 +1742,7 @@ impl App {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            model_missing: cfg.missing_dictation_model(),
             keep_audio_days: cfg.dictation.keep_audio_days,
         }
     }

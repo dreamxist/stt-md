@@ -45,6 +45,13 @@ pub struct DictationConfig {
     pub mode: String,
     /// Whisper model for dictation, in the models folder. When the file is
     /// not there the meeting model is used.
+    /// The default is large-v3-turbo quantized to 5 bits. Turbo is the
+    /// fastest whisper that still gets Spanish right (four decoder layers
+    /// instead of thirty-two); the quantized file is a third of the size of
+    /// the meeting model, so it loads faster after an idle unload and holds
+    /// less memory while it waits between dictations. The smaller models
+    /// (`small`, `base`) are faster still but misspell too much Spanish to
+    /// paste unread.
     pub whisper_model_filename: String,
     /// The model stays in memory this long after the last dictation, so the
     /// next one does not wait for it to load. 0 unloads it right away.
