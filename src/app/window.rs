@@ -1104,13 +1104,13 @@ mod tests {
                 {
                     "id": "2026-11-10-170900-000", "when": when_es(entries[0].at, Local::now().year()),
                     "text": "Hola, ¿cómo estás?", "raw": "eh hola cómo estás", "mode": "super", "app": "Notas",
-                    "duration": "32 s", "model": "modelo-de-prueba", "pasted": true,
+                    "duration": "32 s", "model": "modelo-de-prueba", "polish": "1,2 s", "pasted": true,
                 },
                 // The cleanup changed nothing: the raw text is not sent twice.
                 {
                     "id": "2026-11-10-170500-000", "when": when_es(entries[1].at, Local::now().year()),
                     "text": "Listo.", "mode": "super", "app": "Notas",
-                    "duration": "32 s", "model": "modelo-de-prueba", "pasted": true,
+                    "duration": "32 s", "model": "modelo-de-prueba", "polish": "1,2 s", "pasted": true,
                 },
             ])
         );
