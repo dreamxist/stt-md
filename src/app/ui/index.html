@@ -213,7 +213,7 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
       <h4>Modelo</h4>
       <div class="filas">
         <div class="fila"><div class="que"><b>Resumen de las notas</b><span id="modelo"></span></div></div>
-        <div class="fila"><div class="que"><b>API key de Gemini</b><span id="key-estado"></span></div><button class="boton" data-send="key" data-key></button><button class="boton peligro" data-send="remove_key" data-remove-key>Quitar</button></div>
+        <div class="fila"><div class="que"><b data-key-name>API key de Gemini</b><span id="key-estado"></span></div><button class="boton" data-send="key" data-key></button><button class="boton peligro" data-send="remove_key" data-remove-key>Quitar</button></div>
       </div>
     </div>
     <div class="grupo">
@@ -240,7 +240,7 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
     <div class="grupo">
       <h4>Resumen</h4>
       <div class="filas">
-        <div class="fila"><div class="que"><b>API key de Gemini</b><span id="cfg-key-estado"></span></div><button class="boton" data-send="key" data-key></button><button class="boton peligro" data-send="remove_key" data-remove-key>Quitar</button></div>
+        <div class="fila"><div class="que"><b data-key-name>API key de Gemini</b><span id="cfg-key-estado"></span></div><button class="boton" data-send="key" data-key></button><button class="boton peligro" data-send="remove_key" data-remove-key>Quitar</button></div>
       </div>
     </div>
     <div class="grupo">
@@ -565,6 +565,7 @@ window.sttRender = (s) => {
   for (const id of ['key-estado', 'cfg-key-estado']) $(id).textContent = s.has_key ? 'Guardada en el Llavero' : 'Sin configurar: se resume con el modelo local';
   for (const b of document.querySelectorAll('[data-key]')) b.textContent = s.has_key ? 'Cambiar…' : 'Configurar…';
   for (const b of document.querySelectorAll('[data-remove-key]')) b.hidden = !s.has_key;
+  for (const b of document.querySelectorAll('[data-key-name]')) b.textContent = 'API key de ' + s.key_name;
   $('cfg-notas').textContent = s.notes_dir || '';
   $('cfg-pill').textContent = s.pill ? 'Activada' : 'Desactivada';
 

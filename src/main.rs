@@ -1,5 +1,5 @@
 use stt_md::{
-    activity::KeepAwake, api_key, app_state, calendar_reminder, config, control, dictation, history, jobs, logging,
+    activity::KeepAwake, api_key, app_state, calendar_reminder, config, control, dictation, history, llm, jobs, logging,
     meeting_detector, notifications, paths, pipeline, recording, sounds, usage,
 };
 
@@ -230,15 +230,18 @@ fn claim_single_instance() -> anyhow::Result<Option<std::fs::File>> {
     }
 }
 
-fn configure_gemini_key() {
-    let Some(key) = api_key::ask_for_gemini_key() else {
+fn configure_key(provider: llm::Provider) {
+    let Some(key) = api_key::ask_for_key(&provider.key_name()) else {
         return;
     };
-    let result = api_key::validate_gemini_key(&key).and_then(|()| api_key::save_gemini_key(&key));
+    let result = api_key::validate_key_for(&provider, &key).and_then(|()| api_key::save_key_for(&provider, &key));
     match result {
         Ok(()) => api_key::show_message(
             "stt-md",
-            "Listo: la key funciona y quedó guardada en el Llavero. Las próximas reuniones se resumen con Gemini.",
+            &format!(
+                "Listo: la key quedó guardada en el Llavero. Las próximas reuniones y dictados usan {}.",
+                provider.key_name()
+            ),
         ),
         Err(e) => api_key::show_message("stt-md", &format!("No se guardó la key: {e:#}")),
     }
@@ -406,6 +409,7 @@ struct App {
     summary_text: String,
     spend_text: String,
     has_key: bool,
+    key_name: String,
     recordings_text: String,
     /// Set by the first `quit`, which the loop's last event would repeat.
     has_quit: bool,
@@ -563,6 +567,7 @@ fn run() -> anyhow::Result<()> {
         summary_text: String::new(),
         spend_text: String::new(),
         has_key: false,
+        key_name: "Gemini".to_string(),
         recordings_text: String::new(),
         has_quit: false,
         last_redraw: Instant::now() - REDRAW,
@@ -820,16 +825,17 @@ impl App {
             Action::ShowRecordings => open(&paths::recordings_dir()),
             Action::ConfigureKey => {
                 let tx = self.key_tx.clone();
+                let provider = self.config().key_provider();
                 thread::spawn(move || {
-                    configure_gemini_key();
+                    configure_key(provider);
                     let _ = tx.send(());
                 });
             }
             Action::RemoveKey => {
-                match api_key::delete_gemini_key() {
+                match api_key::delete_key_for(&self.config().key_provider()) {
                     Ok(()) => api_key::show_message(
                         "stt-md",
-                        "Listo: la API key se borró del Llavero. Las reuniones se van a resumir con el modelo local.",
+                        "Listo: la API key se borró del Llavero. Las reuniones y los dictados van a usar el respaldo.",
                     ),
                     Err(e) => api_key::show_message("stt-md", &format!("No se pudo borrar: {e:#}")),
                 }
@@ -1429,6 +1435,7 @@ impl App {
             summary: self.summary_text.clone(),
             spend: self.spend_text.clone(),
             has_key: self.has_key,
+            key_name: self.key_name.clone(),
             recordings: self.recordings_text.clone(),
             level: active.map_or(0.0, |a| a.session.mic_level()),
             pill: cfg.recording_pill,
@@ -1450,21 +1457,31 @@ impl App {
 
     fn refresh_summary_items(&mut self) {
         let cfg = self.config();
-        let has_key = api_key::gemini_key().is_some();
-        let chain = cfg.summary_models();
-        let uses_gemini = chain.first().is_some_and(|m| m.starts_with("gemini-"));
-        self.summary_text = match (uses_gemini, has_key) {
-            (true, true) => format!("Resumen: {} (respaldo local)", chain[0]),
-            (true, false) => format!("Resumen: local, falta la API key de {}", chain[0]),
-            (false, _) => format!("Resumen: local ({})", cfg.ollama_model),
+        let key_provider = cfg.key_provider();
+        let has_key = api_key::key_for(&key_provider).is_some();
+        let chain = cfg.llm_chain();
+        let first = chain.first();
+        let fallback = chain.get(1).map(|p| p.label());
+        self.summary_text = match first {
+            Some(p) if p.is_local() => format!("Resumen: local ({})", p.label()),
+            Some(p) if !has_key && *p == key_provider => {
+                format!("Resumen: {}, falta la API key de {}", fallback.as_deref().unwrap_or("local"), key_provider.key_name())
+            }
+            Some(p) => match fallback {
+                Some(f) => format!("Resumen: {} (respaldo {f})", p.label()),
+                None => format!("Resumen: {}", p.label()),
+            },
+            None => format!("Resumen: local ({})", cfg.ollama_model),
         };
         self.has_key = has_key;
+        self.key_name = key_provider.key_name();
         self.menu.summarizer.set_text(&self.summary_text);
-        self.menu.key.set_text(if has_key {
-            "Cambiar API key de Gemini…"
-        } else {
-            "Configurar API key de Gemini…"
-        });
+        self.menu.key.set_text(&format!(
+            "{} API key de {}…",
+            if has_key { "Cambiar" } else { "Configurar" },
+            self.key_name
+        ));
+        self.menu.remove_key.set_text(&format!("Quitar API key de {}", self.key_name));
         self.menu.remove_key.set_enabled(has_key);
         self.refresh_spend_item();
     }

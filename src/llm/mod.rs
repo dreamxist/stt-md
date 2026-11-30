@@ -1,6 +1,10 @@
 pub mod gemini;
 pub mod ollama;
+pub mod openai;
 pub mod prompts;
+pub mod provider;
+
+pub use provider::Provider;
 
 use std::collections::{HashMap, HashSet};
 
@@ -48,18 +52,18 @@ pub struct MeetingSummary {
 ///
 /// Never returns an error on purpose: losing a meeting because a local 7B model
 /// emitted broken JSON is a worse outcome than a note without a summary.
-pub fn summarize_with_fallback(prompt: &str, models: &[&str], url: &str) -> MeetingSummary {
+pub fn summarize_with_fallback(prompt: &str, providers: &[Provider]) -> MeetingSummary {
     let mut last_error = String::from("no summary model configured");
-    for (i, model) in models.iter().enumerate() {
-        let attempts = if i + 1 == models.len() { 2 } else { 1 };
+    for (i, provider) in providers.iter().enumerate() {
+        let attempts = if i + 1 == providers.len() { 2 } else { 1 };
         for _ in 0..attempts {
-            match summarize_once(prompt, model, url) {
+            match summarize_once(prompt, provider) {
                 Ok(mut s) => {
-                    s.model = Some((*model).to_string());
+                    s.model = Some(provider.label());
                     return s;
                 }
                 Err(e) => {
-                    eprintln!("[stt-md] summary with {model} failed: {e:#}");
+                    eprintln!("[stt-md] summary with {} failed: {e:#}", provider.label());
                     last_error = e.to_string();
                 }
             }
@@ -68,14 +72,31 @@ pub fn summarize_with_fallback(prompt: &str, models: &[&str], url: &str) -> Meet
     MeetingSummary::unsummarized(&last_error)
 }
 
-fn summarize_once(prompt: &str, model: &str, url: &str) -> anyhow::Result<MeetingSummary> {
-    let raw = if model.starts_with("gemini-") {
-        gemini::generate_json(prompt, model)?
-    } else {
-        ollama::generate_json(prompt, model, url)?
-    };
+fn summarize_once(prompt: &str, provider: &Provider) -> anyhow::Result<MeetingSummary> {
+    let raw = provider.generate_json(prompt, None)?;
     serde_json::from_str(&raw)
-        .map_err(|e| anyhow::anyhow!("{model} returned invalid JSON: {e}\n--- raw ---\n{raw}"))
+        .map_err(|e| anyhow::anyhow!("{} returned invalid JSON: {e}\n--- raw ---\n{raw}", provider.label()))
+}
+
+impl Provider {
+    /// The prompt in, the model's JSON text out. `timeout` is for callers
+    /// that cannot wait the minutes a meeting summary may take.
+    pub fn generate_json(&self, prompt: &str, timeout: Option<std::time::Duration>) -> anyhow::Result<String> {
+        use std::time::Duration;
+        match self {
+            Self::Gemini { model } => {
+                gemini::generate_json_within(prompt, model, timeout.unwrap_or(Duration::from_secs(300)))
+            }
+            Self::Ollama { url, model } => {
+                ollama::generate_json_within(prompt, model, url, timeout.unwrap_or(Duration::from_secs(600)))
+            }
+            Self::OpenAiCompatible { base_url, model } => {
+                let key = crate::api_key::key_for(self);
+                let wait = timeout.unwrap_or(Duration::from_secs(if self.is_local() { 600 } else { 300 }));
+                openai::generate_json(base_url, key.as_deref(), model, prompt, wait)
+            }
+        }
+    }
 }
 
 impl MeetingSummary {

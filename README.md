@@ -119,6 +119,25 @@ curl -L -o "$HOME/Library/Application Support/stt-md/models/ggml-large-v3-turbo-
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 ```
 
+### Proveedores de LLM
+
+Los resúmenes y la limpieza de los dictados usan el mismo proveedor. Sin bloque `[llm]` todo sigue como antes: `summary_model` o la API key de Gemini guardada, y `ollama_model` como respaldo local. Con `[llm]` se elige entre Gemini y cualquier endpoint compatible con OpenAI (chat completions): OpenRouter (y los modelos que ofrece, como DeepSeek, Qwen, Kimi o GLM), OpenAI, xAI Grok, DeepSeek, el `/v1` de Ollama y Claude por el endpoint compatible de Anthropic.
+
+```toml
+[llm]
+provider = "openai_compatible"            # o "gemini"
+base_url = "https://openrouter.ai/api/v1"
+model = "deepseek/deepseek-chat"
+
+# Opcional, uno solo. Sin él, el respaldo es el Ollama local de siempre.
+[llm.fallback]
+provider = "openai_compatible"
+base_url = "http://localhost:11434/v1"
+model = "qwen2.5:7b"
+```
+
+La key va al Llavero, una por proveedor (Gemini, o el host de `base_url`), nunca en `config.toml` ni en el log. En **Resumen y gasto** y en **Configuración** se pega o se quita solo la del proveedor elegido. Un endpoint local no necesita key. La línea de gasto sigue siendo solo la de Gemini.
+
 ### Importar vocabulario de otra app de dictado
 
 ```sh

@@ -108,6 +108,11 @@ pub struct Config {
     /// Dictation into any app with a lone modifier key; see the README.
     #[serde(default)]
     pub dictation: crate::dictation::settings::DictationConfig,
+
+    /// Which LLM summarizes and cleans dictations. Empty keeps the older
+    /// `summary_model` / Gemini key / `ollama_model` behaviour.
+    #[serde(default)]
+    pub llm: crate::llm::provider::LlmConfig,
 }
 
 fn default_true() -> bool {
@@ -170,31 +175,42 @@ impl Default for Config {
             keep_recordings_days: None,
             recording_pill: false,
             dictation: Default::default(),
+            llm: Default::default(),
         }
     }
 }
 
 impl Config {
-    /// Models to try for the summary, preferred first. A saved Gemini key
-    /// turns Gemini on even when the config doesn't name a model, so setting
-    /// the key from the menu is all it takes.
-    pub fn summary_models(&self) -> Vec<String> {
-        self.summary_models_given(crate::api_key::gemini_key().is_some())
+    /// Providers to try for summaries and dictation cleanup, preferred
+    /// first. Without an `[llm]` block a saved Gemini key turns Gemini on
+    /// even when the config doesn't name a model, so setting the key from the
+    /// menu is all it takes.
+    pub fn llm_chain(&self) -> Vec<crate::llm::Provider> {
+        self.llm_chain_given(crate::api_key::gemini_key().is_some())
     }
 
-    fn summary_models_given(&self, has_gemini_key: bool) -> Vec<String> {
-        let cloud = self.summary_model.clone().or_else(|| {
-            has_gemini_key.then(|| crate::llm::gemini::DEFAULT_MODEL.to_string())
-        });
-        cloud
+    fn llm_chain_given(&self, has_gemini_key: bool) -> Vec<crate::llm::Provider> {
+        crate::llm::provider::chain(
+            &self.llm,
+            self.summary_model.as_deref(),
+            &self.ollama_model,
+            &self.ollama_url,
+            has_gemini_key,
+        )
+    }
+
+    /// The provider whose key the window and the menu manage.
+    pub fn key_provider(&self) -> crate::llm::Provider {
+        self.llm_chain_given(true)
             .into_iter()
-            .chain(std::iter::once(self.ollama_model.clone()))
-            .collect()
+            .find(|p| p.key_account().is_some() && !p.is_local())
+            .unwrap_or(crate::llm::Provider::Gemini { model: crate::llm::gemini::DEFAULT_MODEL.to_string() })
     }
 
     /// Checks what a recording will need before one is made: the whisper
     /// model on disk and somewhere to write the note.
     pub fn validate(&self) -> Result<()> {
+        self.llm.check().map_err(|e| anyhow::anyhow!(e))?;
         let model_path = self.whisper_model_path();
         if !model_path.exists() {
             anyhow::bail!(
@@ -270,22 +286,19 @@ mod tests {
 
     #[test]
     fn summary_models_put_the_cloud_model_before_the_local_one() {
+        let labels = |cfg: &Config, key| cfg.llm_chain_given(key).iter().map(|p| p.label()).collect::<Vec<_>>();
         let mut cfg = Config::default();
-        assert_eq!(cfg.summary_models_given(false), vec!["qwen2.5:7b"]);
+        assert_eq!(labels(&cfg, false), vec!["qwen2.5:7b"]);
         cfg.summary_model = Some("gemini-3.8-flash".into());
-        assert_eq!(
-            cfg.summary_models_given(false),
-            vec!["gemini-3.8-flash", "qwen2.5:7b"]
-        );
+        assert_eq!(labels(&cfg, false), vec!["gemini-3.8-flash", "qwen2.5:7b"]);
     }
 
     #[test]
     fn a_saved_gemini_key_is_enough_to_summarize_with_gemini() {
         let cfg = Config::default();
-        assert_eq!(
-            cfg.summary_models_given(true),
-            vec![crate::llm::gemini::DEFAULT_MODEL, "qwen2.5:7b"]
-        );
+        let labels: Vec<String> = cfg.llm_chain_given(true).iter().map(|p| p.label()).collect();
+        assert_eq!(labels, vec![crate::llm::gemini::DEFAULT_MODEL, "qwen2.5:7b"]);
+        assert_eq!(cfg.key_provider().key_name(), "Gemini");
     }
 
     #[test]

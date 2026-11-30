@@ -17,15 +17,15 @@ use super::settings::{Mode, ModeKind};
 use super::text::{apply_replacements, vocabulary_prompt};
 use crate::audio_utils::resample_to_16k;
 use crate::config::Config;
-use crate::llm::{gemini, ollama};
+use crate::llm::provider::first_ok;
 use crate::transcription::whisper::{DEFAULT_INITIAL_PROMPT, WhisperEngine};
 
 /// Shorter than this is a slip of the finger, not a dictation.
 const MIN_AUDIO: Duration = Duration::from_millis(400);
 /// How long the app in front gets to read the pasteboard after ⌘V.
 const PASTE_SETTLE: Duration = Duration::from_millis(300);
-const GEMINI_TIMEOUT: Duration = Duration::from_secs(8);
-const OLLAMA_TIMEOUT: Duration = Duration::from_secs(20);
+const CLOUD_TIMEOUT: Duration = Duration::from_secs(8);
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct Run {
     pub id: String,
@@ -210,22 +210,20 @@ fn clean(raw: &str, run: &Run, cfg: &Config) -> Option<(String, String)> {
     let d = &cfg.dictation;
     let ctx = &run.context;
     let prompt = build_cleanup_prompt(raw, ctx, &d.vocabulary, run.mode.instructions.as_deref());
-    for model in cfg.summary_models() {
-        let t = Instant::now();
-        let answer = if model.starts_with("gemini-") {
-            gemini::generate_json_within(&prompt, &model, GEMINI_TIMEOUT)
-        } else {
-            ollama::generate_json_within(&prompt, &model, &cfg.ollama_url, OLLAMA_TIMEOUT)
-        };
-        match answer {
-            Ok(a) => match parse_cleanup(&a, raw) {
-                Some(text) => return Some((text, model)),
-                None => eprintln!("[stt-md] dictation cleanup with {model}: unusable answer after {} ms", t.elapsed().as_millis()),
-            },
-            Err(e) => eprintln!("[stt-md] dictation cleanup with {model} failed after {} ms: {e:#}", t.elapsed().as_millis()),
+    let providers = cfg.llm_chain();
+    let t = Instant::now();
+    let found = first_ok(&providers, |p| {
+        let wait = if p.is_local() { LOCAL_TIMEOUT } else { CLOUD_TIMEOUT };
+        let answer = p.generate_json(&prompt, Some(wait))?;
+        parse_cleanup(&answer, raw).ok_or_else(|| anyhow::anyhow!("unusable cleanup answer"))
+    });
+    match found {
+        Ok((text, p)) => Some((text, p.label())),
+        Err(e) => {
+            eprintln!("[stt-md] dictation cleanup failed after {} ms, pasting the raw text: {e}", t.elapsed().as_millis());
+            None
         }
     }
-    None
 }
 
 fn paste(text: &str, cfg: &Config) -> PasteOutcome {
