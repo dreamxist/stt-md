@@ -65,7 +65,10 @@ const SPEND_REFRESH: Duration = Duration::from_secs(60);
 /// How long a dictation waits before it shows its pill and plays its sound.
 /// The key that starts it is also half of every ⌘ shortcut typed with that
 /// hand, and those are over, and cancelled, well inside this.
-const TICK_DICTATION: Duration = Duration::from_millis(33);
+const TICK_DICTATION: Duration = Duration::from_millis(16);
+/// The least time between two levels sent to the floating recorder: one
+/// per frame of a 60 Hz screen.
+const LEVEL_EVERY: Duration = Duration::from_millis(16);
 
 const USAGE: &str = "\
 stt-md                 abre la app en la menubar
@@ -531,6 +534,8 @@ struct App {
     dictation_raw: Option<String>,
     /// Levels sent to the capsule in this dictation, for the log.
     dictation_meter_pushes: u32,
+    /// When the last one was sent.
+    dictation_level_at: Option<Instant>,
     /// Held while a dictation is under way; see [`KeepAwake::responsive`].
     dictation_awake: Option<KeepAwake>,
     /// The key that dictates, as the window names it.
@@ -746,6 +751,7 @@ fn run() -> anyhow::Result<()> {
         dictation_key_at: None,
         dictation_raw: None,
         dictation_meter_pushes: 0,
+        dictation_level_at: None,
         dictation_awake: None,
         dictation_key: None,
         dictations: Vec::new(),
@@ -1100,19 +1106,18 @@ impl App {
         if let Some(pill) = &self.dictation_pill {
             pill.state(DictationStage::Listening.word(), &dictation_timer(0), None);
             pill.level(0.0);
-            pill.show(target);
+            pill.show();
         }
         self.dictation_pill_up = true;
         self.dictation_pill_leaving = None;
         self.dictation_pill_drawn = None;
         self.dictation_meter_pushes = 0;
-        let key_to_pill = key_at.elapsed();
-        self.play_dictation_sound(sounds::dictation::play_start);
-        println!(
-            "[stt-md] dictation start: key_to_pill={}ms key_to_sound={}ms",
-            key_to_pill.as_millis(),
-            key_at.elapsed().as_millis()
-        );
+        self.dictation_level_at = None;
+        println!("[stt-md] dictation start: key_to_pill={}ms", key_at.elapsed().as_millis());
+        // Its own thread logs `key_to_sound` once the sound has started.
+        if self.config().dictation.sounds && self.recording.is_none() {
+            sounds::dictation::play_start(key_at);
+        }
     }
 
     /// Makes the floating recorder, hidden, if there is none yet. Tried
@@ -1245,7 +1250,11 @@ impl App {
             self.dictation_pill_drawn = Some(drawn);
             pill.state(stage.word(), &dictation_timer(drawn.1), raw);
         }
-        if listening {
+        // One level a frame and no more. Telling the page wakes this loop
+        // again, so without the wait every level sent asked for the next:
+        // twenty thousand a second, each a script for the web view to run.
+        if listening && self.dictation_level_at.is_none_or(|at| at.elapsed() >= LEVEL_EVERY) {
+            self.dictation_level_at = Some(Instant::now());
             pill.level(self.dictation.level());
             self.dictation_meter_pushes += 1;
         }

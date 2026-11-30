@@ -12,7 +12,7 @@ use crossbeam_channel::{unbounded, Receiver};
 
 use super::chunker::{Chunker, RATE};
 use super::engine::EngineCache;
-use super::meter::{self, Meter};
+use super::meter::{self, AutoGain, Meter};
 use crate::audio_utils::Resampler;
 use crate::recording::mic::MicCapture;
 
@@ -46,6 +46,8 @@ pub struct Session {
     // Dropping the capture closes the channel, which is what ends the worker.
     mic: MicCapture,
     meter: Arc<Meter>,
+    /// For the bars only, with when it was last asked.
+    gain: parking_lot::Mutex<(AutoGain, Instant)>,
     cancelled: Arc<AtomicBool>,
     worker: JoinHandle<Option<Captured>>,
 }
@@ -83,13 +85,17 @@ impl Session {
 
         let worker_cancelled = cancelled.clone();
         let worker = thread::spawn(move || decode(whisper, pcm_rx, &worker_cancelled));
-        Ok(Self { started: Instant::now(), mic, meter: heard, cancelled, worker })
+        let gain = parking_lot::Mutex::new((AutoGain::default(), Instant::now()));
+        Ok(Self { started: Instant::now(), mic, meter: heard, gain, cancelled, worker })
     }
 
     /// Microphone level since it was last asked, 0 to 1, as the bars of
     /// the floating recorder draw it.
     pub fn level(&self) -> f32 {
-        self.meter.level()
+        let mut gain = self.gain.lock();
+        let dt = gain.1.elapsed().as_secs_f32();
+        gain.1 = Instant::now();
+        gain.0.show(self.meter.recent(), dt)
     }
 
     /// Closes the microphone; what is left is waiting for whisper, which

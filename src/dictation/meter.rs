@@ -62,6 +62,66 @@ impl Loudest {
     }
 }
 
+/// Gain for the eye only: how tall the bars stand for a given loudness,
+/// set by what this microphone and this voice have been doing. A fixed
+/// scale leaves a quiet voice on a quiet microphone near the floor; here
+/// the room's own noise is the floor and the recent voice is the top, so
+/// ordinary speech fills most of the height and silence lies flat. The
+/// audio that is recorded and transcribed is never touched.
+#[derive(Debug, Clone)]
+pub struct AutoGain {
+    /// The room, in dB: falls to a quieter moment at once, creeps up.
+    floor: f32,
+    /// The voice lately, in dB: jumps up to a louder one, lets go slowly.
+    top: f32,
+}
+
+/// Nothing below this is ever drawn: digital silence, a muted microphone.
+const SILENCE_DB: f32 = -75.0;
+/// How far over the room a sound must be before a bar moves.
+const GATE_DB: f32 = 5.0;
+/// The least distance kept between room and voice, so that a room with
+/// nobody talking is not stretched to fill the bars.
+const SPAN_DB: f32 = 14.0;
+/// How fast the floor rises toward a steady sound, and the top falls back.
+const FLOOR_RISE_DB_S: f32 = 2.0;
+const TOP_FALL_DB_S: f32 = 4.0;
+
+impl Default for AutoGain {
+    fn default() -> Self {
+        Self { floor: -62.0, top: -34.0 }
+    }
+}
+
+impl AutoGain {
+    /// How tall to draw `rms`, 0 to 1, `dt` seconds after the last call.
+    pub fn show(&mut self, rms: f32, dt: f32) -> f32 {
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
+        if !rms.is_finite() || rms <= 0.0 {
+            return 0.0;
+        }
+        let db = (20.0 * rms.log10()).min(0.0);
+        if db < SILENCE_DB {
+            return 0.0;
+        }
+        // The floor is the quietest the room gets: down fast, up slowly.
+        self.floor = if db < self.floor {
+            self.floor + (db - self.floor) * (dt * 10.0).min(1.0)
+        } else {
+            (self.floor + FLOOR_RISE_DB_S * dt).min(db)
+        };
+        // The top is the voice: up fast, and back down slowly in a pause.
+        self.top = if db > self.top {
+            self.top + (db - self.top) * (dt * 14.0).min(1.0)
+        } else {
+            self.top - TOP_FALL_DB_S * dt
+        }
+        .max(self.floor + SPAN_DB);
+        let gate = self.floor + GATE_DB;
+        ((db - gate) / (self.top - gate)).clamp(0.0, 1.0)
+    }
+}
+
 /// What the microphone of one dictation has been doing.
 #[derive(Debug, Default)]
 pub struct Meter {
@@ -79,7 +139,12 @@ impl Meter {
         self.peak.offer(level);
     }
 
-    /// What to draw now, 0 to 1.
+    /// The loudest block since this was last asked, as a raw RMS.
+    pub fn recent(&self) -> f32 {
+        self.recent.take()
+    }
+
+    /// What to draw now on a fixed scale, 0 to 1.
     pub fn level(&self) -> f32 {
         shown(self.recent.take())
     }
@@ -185,5 +250,67 @@ mod tests {
         assert_eq!(mono(vec![0.5, -0.5], 1), vec![0.5, -0.5]);
         assert_eq!(rms(&[]), 0.0);
         assert!((rms(&[0.5, -0.5, 0.5, -0.5]) - 0.5).abs() < 1e-6);
+    }
+
+    /// Runs `seconds` of a steady `rms` through the gain at sixty readings
+    /// a second and returns the last height drawn.
+    fn hold(gain: &mut AutoGain, rms: f32, seconds: f32) -> f32 {
+        let mut last = 0.0;
+        for _ in 0..(seconds * 60.0) as usize {
+            last = gain.show(rms, 1.0 / 60.0);
+        }
+        last
+    }
+
+    #[test]
+    fn a_quiet_voice_fills_the_bars_and_the_room_stays_flat() {
+        // A dictation whose loudest block is an RMS of 0.036, the one that
+        // barely moved the bars: syllables around 0.02 over a room at 0.0015.
+        let (room, voice) = (0.0015, 0.02);
+        let mut gain = AutoGain::default();
+        assert!(hold(&mut gain, room, 1.0) < 0.05);
+        let mut tallest: f32 = 0.0;
+        let mut pauses: f32 = 0.0;
+        for _ in 0..8 {
+            tallest = tallest.max(hold(&mut gain, voice, 0.25));
+            pauses = pauses.max(hold(&mut gain, room, 0.15));
+        }
+        assert!(tallest > 0.75, "a normal voice only reached {tallest}");
+        assert!(pauses < 0.05, "the room drew {pauses} between words");
+        // On the fixed scale the same voice stands under half the height.
+        assert!(shown(voice) < 0.55);
+    }
+
+    #[test]
+    fn the_gain_follows_the_voice_up_and_lets_go_slowly() {
+        let mut gain = AutoGain::default();
+        hold(&mut gain, 0.001, 1.0);
+        // Up at once: a first word is tall within a tenth of a second.
+        assert!(hold(&mut gain, 0.01, 0.1) > 0.6);
+        // A louder voice takes the top; the quiet one is then smaller...
+        assert!(hold(&mut gain, 0.2, 0.5) > 0.9);
+        let after_loud = hold(&mut gain, 0.01, 0.1);
+        assert!(after_loud < 0.6, "{after_loud}");
+        // ...and stands taller again once the top has let go, which takes
+        // seconds of pause, not one.
+        hold(&mut gain, 0.001, 4.0);
+        let later = hold(&mut gain, 0.01, 0.1);
+        assert!(later > after_loud + 0.15, "{after_loud} then {later}");
+    }
+
+    #[test]
+    fn a_steady_noise_becomes_the_floor_and_silence_is_flat() {
+        let mut gain = AutoGain::default();
+        // A fan starts: seen at first, then taken for the room.
+        assert!(hold(&mut gain, 0.004, 0.2) > 0.0);
+        assert_eq!(hold(&mut gain, 0.004, 12.0), 0.0);
+        // A voice over the fan still stands tall.
+        assert!(hold(&mut gain, 0.05, 0.3) > 0.75);
+        for nothing in [0.0, -1.0, f32::NAN, 0.0001] {
+            assert_eq!(gain.show(nothing, 1.0 / 60.0), 0.0);
+        }
+        // An absurd gap between readings moves nothing by more than a quarter second.
+        assert!(gain.show(0.05, f32::INFINITY).is_finite());
+        assert!(gain.show(0.05, 1000.0) <= 1.0);
     }
 }

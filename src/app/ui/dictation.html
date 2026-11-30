@@ -21,30 +21,31 @@
     --sombra:rgba(0,0,0,.42); --sombra2:rgba(0,0,0,.30)}
 }
 *{box-sizing:border-box;margin:0;padding:0}
-/* The window is clear and larger than the capsule: the shadow is drawn
-   here, and the capsule has room to grow when it shows the transcript. */
+/* The window is clear and larger than the capsule, which hangs from its
+   top: the shadow is drawn here, and the capsule has room to grow
+   downward when it shows the transcript. */
 html,body{height:100%;overflow:hidden;background:transparent;user-select:none;-webkit-user-select:none;cursor:default}
-body{display:flex;align-items:flex-end;justify-content:center;padding-bottom:26px}
+body{display:flex;align-items:flex-start;justify-content:center;padding-top:8px}
 #capsula{
-  position:relative;width:176px;height:38px;border-radius:999px;
+  position:relative;width:172px;height:34px;border-radius:999px;
   background:var(--fondo);border:1px solid var(--linea);color:var(--texto);
-  box-shadow:0 8px 22px var(--sombra),0 1px 3px var(--sombra2);
-  transform-origin:50% 100%;
+  box-shadow:0 6px 16px var(--sombra),0 1px 3px var(--sombra2);
+  transform-origin:50% 0;
   transition:width .5s var(--resorte),height .5s var(--resorte),opacity .16s linear,transform .42s var(--resorte);
 }
-.fuera #capsula{opacity:0;transform:translateY(8px) scale(.9);transition:opacity .14s linear,transform .18s var(--suave)}
-.espera #capsula{width:172px}
-.crudo #capsula{width:420px;height:60px}
+.fuera #capsula{opacity:0;transform:translateY(-8px) scale(.9);transition:opacity .14s linear,transform .18s var(--suave)}
+.espera #capsula{width:160px}
+.crudo #capsula{width:400px;height:56px}
 
 /* Two layers, one on top of the other; the stage decides which is seen. */
 .capa{position:absolute;inset:0;display:flex;align-items:center;transition:opacity .2s linear,transform .42s var(--resorte)}
-#oyendo{gap:12px;padding:0 16px 0 18px}
-#despues{gap:11px;padding:0 20px 0 18px;opacity:0;transform:translateY(7px) scale(.96)}
+#oyendo{gap:11px;padding:0 15px 0 16px}
+#despues{gap:10px;padding:0 18px 0 16px;opacity:0;transform:translateY(7px) scale(.96)}
 .espera #oyendo{opacity:0;transform:translateY(-7px) scale(.96)}
 .espera #despues{opacity:1;transform:none}
 
-#onda{flex:1;display:flex;align-items:center;justify-content:space-between;height:22px}
-#onda i{width:3px;height:22px;border-radius:2px;background:var(--texto);transform:scaleY(.1);will-change:transform}
+#onda{flex:1;display:flex;align-items:center;justify-content:space-between;height:20px}
+#onda i{width:3px;height:20px;border-radius:2px;background:var(--texto);transform:scaleY(.1);will-change:transform}
 #reloj{flex:none;font:400 11px var(--mono);font-variant-numeric:tabular-nums;color:var(--texto2);letter-spacing:.01em}
 
 /* Three dots breathing in turn: something is being worked on. */

@@ -36,7 +36,7 @@ const DICTATION_PAGE: &str = include_str!("ui/dictation.html");
 /// The window of the dictation recorder: clear, and larger than the
 /// capsule drawn in it, which needs room for its shadow and to grow when
 /// it shows the transcript.
-const DICTATION_PILL_SIZE: (f64, f64) = (480.0, 124.0);
+const DICTATION_PILL_SIZE: (f64, f64) = (440.0, 96.0);
 /// How long the capsule takes to fade out before its window is put away.
 pub const DICTATION_PILL_LEAVE: std::time::Duration = std::time::Duration::from_millis(200);
 /// Where the pages leave room for the fonts.
@@ -931,7 +931,7 @@ impl DictationPill {
             .with_visible_on_all_workspaces(true)
             .with_focused(false)
             .with_visible(false);
-        if let Some(at) = dictation_pill_position(target) {
+        if let Some(at) = dictation_pill_position() {
             builder = builder.with_position(at);
         }
         let window = builder.build(target)?;
@@ -947,11 +947,11 @@ impl DictationPill {
         Ok(Self { webview, window })
     }
 
-    /// On screen, on the display the pointer is on now, without
+    /// On screen, on the display that has the keyboard now, without
     /// activating: the app in front stays in front. Not tao's
     /// `set_visible`, which makes the window key.
-    pub fn show(&self, target: &EventLoopWindowTarget<()>) {
-        if let Some(at) = dictation_pill_position(target) {
+    pub fn show(&self) {
+        if let Some(at) = dictation_pill_position() {
             self.window.set_outer_position(at);
         }
         unsafe {
@@ -1003,14 +1003,91 @@ pub fn dictation_timer(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// Where the dictation recorder goes: centred near the bottom of the
-/// screen the pointer is on, above where the meeting pill sits.
-fn dictation_pill_position(target: &EventLoopWindowTarget<()>) -> Option<LogicalPosition<f64>> {
-    let (at, screen) = pointer_screen(target)?;
-    let (x, _) = centred(at, screen, DICTATION_PILL_SIZE);
-    // The capsule sits 26 points above the bottom edge of its window.
-    let margin = PILL_MARGIN + PILL_SIZE.1 + 12.0 - 26.0;
-    Some(LogicalPosition::new(x, at.1 + screen.1 - DICTATION_PILL_SIZE.1 - margin))
+/// A screen as AppKit describes it: origin at the bottom left of the
+/// primary screen, y growing upward, in points.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScreenRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+// SAFETY: the layout and encoding of `CGRect`, which is what `NSScreen`
+// answers `frame` and `visibleFrame` with.
+unsafe impl objc2::Encode for ScreenRect {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
+        "CGRect",
+        &[
+            objc2::Encoding::Struct("CGPoint", &[objc2::Encoding::Double, objc2::Encoding::Double]),
+            objc2::Encoding::Struct("CGSize", &[objc2::Encoding::Double, objc2::Encoding::Double]),
+        ],
+    );
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+// SAFETY: the layout and encoding of `NSEdgeInsets`.
+unsafe impl objc2::Encode for EdgeInsets {
+    const ENCODING: objc2::Encoding = objc2::Encoding::Struct("NSEdgeInsets", &[objc2::Encoding::Double, objc2::Encoding::Double, objc2::Encoding::Double, objc2::Encoding::Double]);
+}
+
+/// How far under the menu bar, or the notch, the capsule hangs.
+const DICTATION_PILL_GAP: f64 = 6.0;
+/// How far below the top of its window the page draws the capsule.
+const DICTATION_PILL_INSET: f64 = 8.0;
+
+/// The top left corner of the recorder's window, in tao's coordinates
+/// (origin at the top left of the primary screen, y growing downward):
+/// centred on `screen`, with the capsule just under whatever takes the
+/// top of it. `safe_top` is the height of the notch's band, 0 on a screen
+/// without one; `visible` is the screen without the menu bar and the Dock.
+fn dictation_pill_origin(screen: ScreenRect, visible: ScreenRect, safe_top: f64, primary_height: f64) -> (f64, f64) {
+    let menu_bar = (screen.y + screen.height) - (visible.y + visible.height);
+    // On a notched screen the menu bar is as tall as the notch; the larger
+    // of the two is where the free part of the screen starts.
+    let taken = menu_bar.max(safe_top).max(0.0);
+    let screen_top = primary_height - (screen.y + screen.height);
+    let x = screen.x + (screen.width - DICTATION_PILL_SIZE.0) / 2.0;
+    (x, screen_top + taken + DICTATION_PILL_GAP - DICTATION_PILL_INSET)
+}
+
+/// Where the dictation recorder goes: top centre of the screen that has
+/// the keyboard, which is where the text is going, under its notch or
+/// menu bar. `None` when AppKit has no screen to offer.
+fn dictation_pill_position() -> Option<LogicalPosition<f64>> {
+    // SAFETY: plain getters on `NSScreen`, on the main thread. `mainScreen`
+    // is the screen of the window with the keyboard, `screens[0]` the one
+    // the coordinates are measured from. `safeAreaInsets` is macOS 12; it
+    // is asked for only where it exists.
+    unsafe {
+        let screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen];
+        let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
+        let primary: *mut AnyObject = msg_send![screens, firstObject];
+        if screen.is_null() || primary.is_null() {
+            return None;
+        }
+        let frame: ScreenRect = msg_send![screen, frame];
+        let visible: ScreenRect = msg_send![screen, visibleFrame];
+        let primary_frame: ScreenRect = msg_send![primary, frame];
+        let has_insets: bool = msg_send![screen, respondsToSelector: sel!(safeAreaInsets)];
+        let safe_top = if has_insets {
+            let insets: EdgeInsets = msg_send![screen, safeAreaInsets];
+            insets.top
+        } else {
+            0.0
+        };
+        let (x, y) = dictation_pill_origin(frame, visible, safe_top, primary_frame.height);
+        Some(LogicalPosition::new(x, y))
+    }
 }
 
 /// The floating pill: timer, level and a stop button while a meeting is
@@ -1634,6 +1711,34 @@ mod tests {
         assert!(DICTATION_PAGE.contains("html,body{height:100%;overflow:hidden;background:transparent"));
         // And the capsule has fully rounded ends whatever its height.
         assert!(DICTATION_PAGE.contains("border-radius:999px"));
+    }
+
+    #[test]
+    fn the_recorder_hangs_under_the_notch_or_the_menu_bar() {
+        let rect = |x, y, width, height| ScreenRect { x, y, width, height };
+        let (w, _) = DICTATION_PILL_SIZE;
+        let under = DICTATION_PILL_GAP - DICTATION_PILL_INSET;
+        // A notched laptop screen: the notch's band is 38 points, and so
+        // is its menu bar.
+        let laptop = rect(0.0, 0.0, 1512.0, 982.0);
+        let (x, y) = dictation_pill_origin(laptop, rect(0.0, 70.0, 1512.0, 874.0), 38.0, 982.0);
+        assert_eq!((x, y), ((1512.0 - w) / 2.0, 38.0 + under));
+        // No notch: under a 25 point menu bar.
+        let plain = rect(0.0, 0.0, 1440.0, 900.0);
+        let (_, y) = dictation_pill_origin(plain, rect(0.0, 0.0, 1440.0, 875.0), 0.0, 900.0);
+        assert_eq!(y, 25.0 + under);
+        // A second screen to the right, taller, its bottom below the
+        // primary's: centred on itself, measured from the primary's top.
+        let side = rect(1512.0, -98.0, 1920.0, 1080.0);
+        let (x, y) = dictation_pill_origin(side, rect(1512.0, -98.0, 1920.0, 1055.0), 0.0, 982.0);
+        assert_eq!(x, 1512.0 + (1920.0 - w) / 2.0);
+        assert_eq!(y, 982.0 - (-98.0 + 1080.0) + 25.0 + under);
+        // A menu bar that hides itself leaves nothing taken: the top edge.
+        let (_, y) = dictation_pill_origin(plain, plain, 0.0, 900.0);
+        assert_eq!(y, under);
+        // The page draws the capsule where the window expects it, and small.
+        assert!(DICTATION_PAGE.contains(&format!("padding-top:{DICTATION_PILL_INSET}px")));
+        assert!(DICTATION_PAGE.contains("width:172px;height:34px"));
     }
 
     #[test]
