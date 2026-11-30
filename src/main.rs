@@ -1,5 +1,5 @@
 use stt_md::{
-    activity::KeepAwake, api_key, app_state, calendar_reminder, config, control, history, jobs, logging,
+    activity::KeepAwake, api_key, app_state, calendar_reminder, config, control, dictation, history, jobs, logging,
     meeting_detector, notifications, paths, pipeline, recording, sounds, usage,
 };
 
@@ -29,7 +29,8 @@ use tray_icon::TrayIcon;
 
 use app::icon;
 use app::menu::{pretty_hotkey, Action, AppMenu, RECENT_NOTES};
-use app::window::{AppWindow, Library, PageFailed, PageState, Pill, UiCommand};
+use app::window::{AppWindow, Library, PageFailed, PagePermissions, PageState, Pill, UiCommand};
+use dictation::Dictation;
 use app_state::AppState;
 use config::{Config, OutputMode};
 use jobs::{Job, JobEvent, JobStatus, SharedConfig};
@@ -64,7 +65,9 @@ stt-md quit            cierra la app abierta; lo que esté grabando queda en col
 stt-md show            abre la ventana de la app abierta, o la trae al frente
 stt-md start --video   empieza grabando audio + pantalla (--audio: solo audio)
 stt-md --selftest [s] [--video]
-                       graba s segundos (20) y procesa, sin menubar";
+                       graba s segundos (20) y procesa, sin menubar
+stt-md import-superwhisper <settings.json>
+                       suma el vocabulario y los reemplazos de otra app de dictado a config.toml";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -89,6 +92,30 @@ fn main() {
             }
         }
         Some("help" | "--help" | "-h") => println!("{USAGE}"),
+        Some("import-superwhisper") => {
+            let Some(path) = args.get(1) else {
+                eprintln!("falta la ruta a settings.json\n\n{USAGE}");
+                std::process::exit(2);
+            };
+            if let Err(e) = Config::load_or_init() {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+            match dictation::import::import_file(Path::new(path), &Config::config_path()) {
+                Ok(m) => println!(
+                    "importado: {} palabras y {} reemplazos nuevos ({} y {} en total) → {}",
+                    m.added_words,
+                    m.added_replacements,
+                    m.vocabulary.len(),
+                    m.replacements.len(),
+                    Config::config_path().display()
+                ),
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(_) => match control::Command::parse(&args.join(" ")) {
             Some(command) => match control::send(&paths::socket_path(), command) {
                 Ok(reply) => {
@@ -349,6 +376,7 @@ struct App {
     keep_awake: Option<KeepAwake>,
     key_tx: Sender<()>,
     key_rx: Receiver<()>,
+    dictation: Dictation,
 
     /// The app window, while it is open.
     window: Option<AppWindow>,
@@ -484,6 +512,12 @@ fn run() -> anyhow::Result<()> {
     });
     // The key dialog blocks while open, so it runs off the main thread and
     // reports back here; menu items can only be touched from the event loop.
+    let dictation = Dictation::new(&cfg.read(), {
+        let proxy = proxy.clone();
+        move || {
+            let _ = proxy.send_event(());
+        }
+    });
     let (key_tx, key_rx) = unbounded::<()>();
     let (ui_tx, ui_rx) = unbounded::<String>();
     let (library_tx, library_rx) = unbounded::<(u64, Library)>();
@@ -513,6 +547,7 @@ fn run() -> anyhow::Result<()> {
         keep_awake: None,
         key_tx,
         key_rx,
+        dictation,
         window: None,
         pill: None,
         library: Library::default(),
@@ -677,7 +712,17 @@ impl App {
             self.show_window(target);
         }
         self.log_window_once_key();
+        let cfg = self.config();
+        let dictation_changed = self.dictation.tick(&cfg);
+        if std::mem::take(&mut self.dictation.history_changed)
+            && let Some(window) = &self.window
+        {
+            window.dictations(&self.dictation.history_json());
+        }
         self.sync_pill(target);
+        if dictation_changed && let Some(pill) = &self.pill {
+            pill.push(&self.page_state());
+        }
         self.push_level();
 
         self.watch_recording();
@@ -704,14 +749,15 @@ impl App {
 
     /// Recording with the window or the pill showing the microphone level.
     fn has_meter(&self) -> bool {
-        self.recording.is_some() && (self.window.is_some() || self.pill.is_some())
+        self.dictation.is_active() || (self.recording.is_some() && (self.window.is_some() || self.pill.is_some()))
     }
 
     fn push_level(&self) {
-        let Some(active) = self.recording.as_ref() else {
-            return;
+        let level = match (self.dictation.level(), self.recording.as_ref()) {
+            (Some(level), _) => level,
+            (None, Some(active)) => active.session.mic_level(),
+            (None, None) => return,
         };
-        let level = active.session.mic_level();
         if let Some(window) = &self.window {
             window.level(level);
         }
@@ -723,8 +769,10 @@ impl App {
     /// The pill is up while recording with the window closed, when the
     /// config asks for it.
     fn sync_pill(&mut self, target: &EventLoopWindowTarget<()>) {
-        let wanted =
-            self.recording.is_some() && self.window.is_none() && self.config().recording_pill;
+        // A dictation always shows the pill: it is the only sign that the
+        // mic is open while the text goes into another app.
+        let wanted = self.dictation.phase() != dictation::Phase::Idle
+            || (self.recording.is_some() && self.window.is_none() && self.config().recording_pill);
         if !wanted {
             self.pill = None;
             return;
@@ -801,8 +849,16 @@ impl App {
             UiCommand::Ready => {
                 if let Some(window) = &self.window {
                     window.library(&self.library);
+                    window.dictations(&self.dictation.history_json());
                 }
             }
+            UiCommand::DictationCopy(id) => self.dictation.copy(&id),
+            UiCommand::DictationPaste(id) => {
+                self.close_window = true;
+                self.dictation.paste_again(&id, &self.config());
+            }
+            UiCommand::DictationStop => self.dictation.stop_from_ui(&self.config()),
+            UiCommand::Permission(which) => dictation::macos::open_privacy_pane(&which),
             UiCommand::Close => self.close_window = true,
             // The window and the pill are never up together.
             UiCommand::Drag => {
@@ -1223,6 +1279,7 @@ impl App {
         match Config::load_or_init().and_then(|cfg| cfg.validate().map(|()| cfg)) {
             Ok(cfg) => {
                 println!("[stt-md] config reloaded");
+                self.dictation.apply_config(&cfg);
                 *self.cfg.write() = Arc::new(cfg);
                 self.refresh_summary_items();
                 // The notes folder may be another one now.
@@ -1377,6 +1434,17 @@ impl App {
             pill: cfg.recording_pill,
             keep_days: cfg.keep_recordings_days,
             notes_dir: cfg.notes_root().display().to_string(),
+            dictado: self.dictation.page(),
+            dictation: self.dictation.info(&cfg),
+            permissions: PagePermissions {
+                mic: match dictation::macos::microphone() {
+                    dictation::macos::MicPermission::Granted => "ok",
+                    dictation::macos::MicPermission::Denied => "denegado",
+                    dictation::macos::MicPermission::NotAsked => "pendiente",
+                },
+                ax: dictation::macos::accessibility(),
+                input: dictation::macos::input_monitoring(),
+            },
         }
     }
 

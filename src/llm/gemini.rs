@@ -69,10 +69,16 @@ struct CandidatePart {
 /// Same contract as `ollama::generate_json`: the prompt in, the model's JSON
 /// text out.
 pub fn generate_json(prompt: &str, model: &str) -> Result<String> {
+    generate_json_within(prompt, model, Duration::from_secs(300))
+}
+
+/// Like [`generate_json`] with a caller-chosen timeout: a dictation cannot
+/// wait minutes the way a meeting summary can.
+pub fn generate_json_within(prompt: &str, model: &str, timeout: Duration) -> Result<String> {
     let key = crate::api_key::gemini_key()
         .context("no Gemini key: add one from the stt-md menu or set GEMINI_API_KEY")?;
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(300))
+        .timeout(timeout)
         .build()?;
     let body = Request {
         contents: [Content { parts: [Part { text: prompt }] }],

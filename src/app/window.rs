@@ -18,6 +18,7 @@ use tao::window::{Theme, Window, WindowBuilder, WindowId};
 use wry::http::Request;
 use wry::{WebView, WebViewBuilder};
 
+use stt_md::dictation::{PageDictation, PageDictationInfo};
 use stt_md::history::HistoryEntry;
 use stt_md::jobs::Job;
 use stt_md::library::{self, Recording};
@@ -109,6 +110,10 @@ impl UiCommand {
             ("quit", None) => Self::Quit,
             ("show", None) => Self::Show,
             ("drag", None) => Self::Drag,
+            ("dictation_copy", Some(id)) if !id.is_empty() => Self::DictationCopy(id.to_string()),
+            ("dictation_paste", Some(id)) if !id.is_empty() => Self::DictationPaste(id.to_string()),
+            ("dictation_stop", None) => Self::DictationStop,
+            ("permission", Some(p @ ("mic" | "ax" | "input"))) => Self::Permission(p.to_string()),
             _ => return None,
         })
     }
@@ -128,6 +133,10 @@ impl UiCommand {
             Self::Recording(i) => Action::Reveal(recordings.get(i)?.file.clone()),
             Self::RecordingNote(i) => Action::OpenNote(recordings.get(i)?.note.clone()?),
             Self::Ready | Self::Close | Self::Drag => return None,
+            // Handled by the app itself: they need the dictation state.
+            Self::DictationCopy(_) | Self::DictationPaste(_) | Self::DictationStop | Self::Permission(_) => {
+                return None;
+            }
             Self::Show => Action::ShowWindow,
             Self::NoteFolder(i) => Action::Reveal(recent.get(i)?.note_path.clone()),
             Self::NoteRecording(i) => {
@@ -174,6 +183,18 @@ pub struct PageState {
     pub pill: bool,
     pub keep_days: Option<u32>,
     pub notes_dir: String,
+    /// The dictation under way, for the pill; `None` when there is none.
+    pub dictado: Option<PageDictation>,
+    pub dictation: PageDictationInfo,
+    pub permissions: PagePermissions,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PagePermissions {
+    /// `ok`, `denegado` or `pendiente`.
+    pub mic: &'static str,
+    pub ax: bool,
+    pub input: bool,
 }
 
 impl PageState {
@@ -663,6 +684,14 @@ impl AppWindow {
     pub fn level(&self, level: f32) {
         push_level(&self.webview, level);
     }
+
+    /// The dictation history, newest first, as JSON from `Dictation`.
+    pub fn dictations(&self, json: &str) {
+        let script = format!("(l => l && window.sttDictations && window.sttDictations(l))({json});");
+        if let Err(e) = self.webview.evaluate_script(&script) {
+            eprintln!("[stt-md] could not update the dictation list: {e}");
+        }
+    }
 }
 
 fn push_state(webview: &WebView, state: &PageState) {
@@ -786,6 +815,17 @@ mod tests {
             pill: false,
             keep_days: None,
             notes_dir: "/notas".to_string(),
+            dictado: Some(PageDictation { phase: "escuchando", timer: "00:12".to_string() }),
+            dictation: PageDictationInfo {
+                enabled: true,
+                listening: true,
+                key: "⌘ derecho".to_string(),
+                mode: "super".to_string(),
+                modes: vec!["super".to_string(), "voz".to_string()],
+                vocabulary: vec!["Zorbix".to_string()],
+                replacements: 1,
+            },
+            permissions: PagePermissions { mic: "ok", ax: false, input: true },
         }
     }
 
@@ -796,7 +836,7 @@ mod tests {
         let mut expected = vec![
             "version", "recording", "timer", "source", "hotkey", "mode", "video_supported", "processing",
             "failed", "summary", "spend", "has_key", "recordings", "level", "pill", "keep_days",
-            "notes_dir",
+            "notes_dir", "dictado", "dictation", "permissions",
         ];
         expected.sort_unstable();
         let mut sorted = keys.clone();
@@ -1168,11 +1208,24 @@ mod tests {
     }
 
     #[test]
+    fn the_pill_and_the_settings_send_words_the_parser_knows() {
+        assert!(PILL_PAGE.contains("'dictation_stop'"));
+        assert_eq!(UiCommand::parse("dictation_stop"), Some(UiCommand::DictationStop));
+        for p in ["mic", "ax", "input"] {
+            assert!(PAGE.contains(&format!("data-send=\"permission:{p}\"")), "no button for {p}");
+            assert_eq!(UiCommand::parse(&format!("permission:{p}")), Some(UiCommand::Permission(p.into())));
+        }
+        assert_eq!(UiCommand::parse("permission:camera"), None);
+        assert_eq!(UiCommand::parse("dictation_copy:"), None);
+    }
+
+    #[test]
     fn the_page_answers_with_words_the_parser_knows() {
         for word in [
             "ready", "toggle", "notes_folder", "config", "log", "recordings", "key", "remove_key", "close",
             "quit", "drag",
             "note:", "note_folder:", "note_recording:", "recording:", "recording_note:", "retry:",
+            "dictation_copy:", "dictation_paste:",
         ] {
             // Sent from a script, or named by the button that sends it.
             // An indexed message is put together from its name and the row.

@@ -4,7 +4,7 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextPar
 
 use super::TranscriptSegment;
 
-const DEFAULT_INITIAL_PROMPT: &str =
+pub const DEFAULT_INITIAL_PROMPT: &str =
     "Reunión técnica de software en español. Vocabulario común: \
      whisper, Ollama, Obsidian, vault, prompt, LLM, frontend, backend, \
      deploy, sprint, standup, PR, merge, commit.";

@@ -161,3 +161,23 @@ pub fn remote_voice_missing(minutes: u64) {
         ),
     );
 }
+
+pub fn dictation_failed(err: &str) {
+    notify("El dictado falló", err);
+}
+
+/// No Accessibility permission (or paste turned off): the text is on the
+/// pasteboard and in the window's Dictado history.
+pub fn dictation_on_pasteboard() {
+    notify(
+        "Dictado copiado",
+        "No se pudo pegar: falta el permiso de Accesibilidad. El texto quedó en el portapapeles (⌘V) y en Dictado.",
+    );
+}
+
+pub fn dictation_needs_input_monitoring(key: &str) {
+    notify(
+        "El dictado necesita un permiso",
+        &format!("Para usar {key} como atajo, activa stt-md en Ajustes del Sistema → Privacidad y seguridad → Monitoreo de entrada."),
+    );
+}

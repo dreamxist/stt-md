@@ -104,6 +104,10 @@ pub struct Config {
     /// pill with the timer, the input level and a stop button.
     #[serde(default)]
     pub recording_pill: bool,
+
+    /// Dictation into any app with a lone modifier key; see the README.
+    #[serde(default)]
+    pub dictation: crate::dictation::settings::DictationConfig,
 }
 
 fn default_true() -> bool {
@@ -165,6 +169,7 @@ impl Default for Config {
             auto_stop_silence_min: default_auto_stop_silence_min(),
             keep_recordings_days: None,
             recording_pill: false,
+            dictation: Default::default(),
         }
     }
 }

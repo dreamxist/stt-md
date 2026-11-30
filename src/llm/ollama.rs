@@ -26,8 +26,13 @@ struct GenerateResponse {
 }
 
 pub fn generate_json(prompt: &str, model: &str, base_url: &str) -> Result<String> {
+    generate_json_within(prompt, model, base_url, Duration::from_secs(600))
+}
+
+/// Like [`generate_json`] with a caller-chosen timeout.
+pub fn generate_json_within(prompt: &str, model: &str, base_url: &str, timeout: Duration) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(600))
+        .timeout(timeout)
         .build()?;
 
     let url = format!("{base_url}/api/generate");

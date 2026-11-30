@@ -44,6 +44,9 @@ serde_json = "1"
 walkdir = "2"
 notify-rust = "4"
 toml = "0.8"
+# Pinned to the version `toml` already pulls in: edits config.toml in place
+# (keeping comments) when importing a vocabulary.
+toml_edit = "=0.20.2"
 anyhow = "1"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSDate", "NSError", "NSPredicate", "NSProcessInfo", "NSString", "NSURL"] }

@@ -24,6 +24,15 @@ pub fn recordings_dir() -> PathBuf {
     subdir("recordings")
 }
 
+/// One JSON line per dictation; separate from the meeting history.
+pub fn dictation_history_file() -> PathBuf {
+    subdir("dictation").join("history.jsonl")
+}
+
+pub fn dictation_audio_dir() -> PathBuf {
+    subdir("dictation/audio")
+}
+
 pub fn models_dir() -> PathBuf {
     subdir("models")
 }

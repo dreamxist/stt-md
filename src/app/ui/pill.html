@@ -15,11 +15,13 @@
   :root{--fondo:var(--grafito); --linea:#383C41; --texto:var(--cal)}
 }
 *{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
 html,body{height:100%;overflow:hidden;background:var(--fondo);color:var(--texto);user-select:none;-webkit-user-select:none;cursor:default}
 body{border:1px solid var(--linea);display:flex;align-items:center;gap:10px;padding:0 8px 0 14px}
 .punto{width:8px;height:8px;border-radius:50%;background:var(--texto);animation:pulso 1.4s ease-in-out infinite;flex:none}
 @keyframes pulso{50%{opacity:.25}}
 #reloj{font:400 13px var(--mono);font-variant-numeric:tabular-nums;min-width:44px}
+#fase{flex:1;font:400 12px var(--mono);color:var(--texto);text-align:center}
 #onda{flex:1;display:flex;align-items:center;justify-content:center;gap:2px;height:24px}
 #onda i{width:2px;height:2px;border-radius:1px;background:var(--niebla);transition:height .1s linear}
 button{flex:none;width:28px;height:28px;border-radius:50%;border:0;background:var(--texto);display:flex;align-items:center;justify-content:center;cursor:default}
@@ -31,6 +33,7 @@ button span{width:10px;height:10px;border-radius:2px;background:var(--fondo)}
 <span class="punto"></span>
 <span id="reloj">00:00</span>
 <div id="onda" aria-hidden="true"></div>
+<span id="fase" hidden></span>
 <button id="detener" title="Detener reunión" aria-label="Detener reunión"><span></span></button>
 <script>
 const send = (message) => window.ipc.postMessage(message);
@@ -44,8 +47,23 @@ window.sttLevel = (level) => {
   levels.push(Math.min(1, Math.sqrt(Math.max(0, level)) * 2.4));
   bars.forEach((bar, i) => { bar.style.height = (2 + levels[i] * 20) + 'px'; });
 };
-window.sttRender = (s) => { document.getElementById('reloj').textContent = s.timer; };
-document.getElementById('detener').onclick = () => send('toggle');
+// A dictation takes the pill over: listening shows the meter, then the
+// words for the two waits; a meeting underneath keeps recording.
+let dictating = false;
+window.sttRender = (s) => {
+  const d = s.dictado;
+  dictating = !!d;
+  document.getElementById('reloj').textContent = d ? d.timer : s.timer;
+  const waiting = !!d && d.phase !== 'escuchando';
+  onda.hidden = waiting;
+  document.getElementById('fase').hidden = !waiting;
+  document.getElementById('fase').textContent = waiting ? d.phase + '…' : '';
+  const stop = document.getElementById('detener');
+  stop.hidden = waiting;
+  stop.title = d ? 'Terminar el dictado' : 'Detener reunión';
+  stop.setAttribute('aria-label', stop.title);
+};
+document.getElementById('detener').onclick = () => send(dictating ? 'dictation_stop' : 'toggle');
 document.addEventListener('mousedown', (e) => {
   if (e.button === 0 && !e.target.closest('button')) send('drag');
 });

@@ -91,8 +91,8 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
 #notas .partes{flex:1;min-height:0;display:flex}
 #notas .lista{width:292px;flex:none;border-right:1px solid var(--linea);display:flex;flex-direction:column}
 #notas .busca{padding:10px 12px;border-bottom:1px solid var(--linea)}
-#buscar{width:100%;height:28px;padding:0 10px;border-radius:7px;border:1px solid var(--linea);background:var(--lateral);font:inherit;color:var(--texto);user-select:text;-webkit-user-select:text}
-#buscar::placeholder{color:var(--texto3)}
+#buscar,#buscar-dictado{width:100%;height:28px;padding:0 10px;border-radius:7px;border:1px solid var(--linea);background:var(--lateral);font:inherit;color:var(--texto);user-select:text;-webkit-user-select:text}
+#buscar::placeholder,#buscar-dictado::placeholder{color:var(--texto3)}
 #filas{flex:1;overflow-y:auto;list-style:none;padding:6px}
 #filas button{display:block;width:100%;text-align:left;padding:9px 10px;border-radius:8px;transition:background .12s var(--ease)}
 #filas button:hover{background:var(--lateral)}
@@ -123,6 +123,14 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
 .fila .que span{display:block;font-size:12px;color:var(--texto2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .fila .valor{font:400 12px var(--mono);color:var(--texto2)}
 .fila .peligro{color:var(--texto2)}
+
+/* Dictado */
+#dictado .busca{max-width:640px;margin-bottom:10px}
+#dictados .fila{align-items:flex-start}
+#dictados .fila .boton{margin-top:2px}
+#dictados .que b.dicho{font-weight:400;white-space:normal;line-height:1.45;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;user-select:text;-webkit-user-select:text;cursor:text}
+#dictados .que span{font:400 11px var(--mono);color:var(--texto3);margin-top:3px}
+#dic-fase{font:400 11px var(--mono);color:var(--texto2)}
 </style>
 </head>
 <body>
@@ -141,6 +149,7 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
   <button class="tab" data-tab="grabaciones"><svg viewBox="0 0 16 16"><path d="M2.5 8h1M5.5 5v6M8 3v10M10.5 5.5v5M13 7.5v1"/></svg>Grabaciones<span class="cuenta" id="n-fallidas"></span></button>
   <button class="tab" data-tab="resumen"><svg viewBox="0 0 16 16"><path d="M2.5 13.5h11M4.5 11V8M8 11V4M11.5 11V6.5"/></svg>Resumen y gasto</button>
   <button class="tab" data-tab="config"><svg viewBox="0 0 16 16"><path d="M2.5 5h6M11.5 5h2M2.5 11h2M7.5 11h6"/><circle cx="10" cy="5" r="1.5"/><circle cx="6" cy="11" r="1.5"/></svg>Configuración</button>
+  <button class="tab" data-tab="dictado"><svg viewBox="0 0 16 16"><path d="M6 3.5a2 2 0 0 1 4 0v4a2 2 0 0 1-4 0zM3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2"/></svg>Dictado<span class="cuenta" id="n-dictados"></span></button>
   <div class="pie"><span class="punto"></span><span id="pie-estado">Listo</span><span class="ver" id="ver"></span></div>
 </nav>
 
@@ -235,6 +244,14 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
       </div>
     </div>
     <div class="grupo">
+      <h4>Permisos</h4>
+      <div class="filas">
+        <div class="fila"><div class="que"><b>Micrófono</b><span>Para grabar reuniones y para dictar</span></div><span class="valor" id="perm-mic"></span><button class="boton" data-send="permission:mic">Abrir Ajustes</button></div>
+        <div class="fila"><div class="que"><b>Accesibilidad</b><span>Para pegar el dictado en la app de adelante y leer el título de su ventana</span></div><span class="valor" id="perm-ax"></span><button class="boton" data-send="permission:ax">Abrir Ajustes</button></div>
+        <div class="fila"><div class="que"><b>Monitoreo de entrada</b><span>Para reconocer la tecla de dictado sola, sin otra tecla</span></div><span class="valor" id="perm-input"></span><button class="boton" data-send="permission:input">Abrir Ajustes</button></div>
+      </div>
+    </div>
+    <div class="grupo">
       <h4>Archivos</h4>
       <div class="filas">
         <div class="fila"><div class="que"><b>Carpeta de notas</b><span id="cfg-notas"></span></div><button class="boton" data-send="notes_folder">Abrir</button></div>
@@ -246,6 +263,25 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
       <div class="filas">
         <div class="fila"><div class="que"><b>Salir de stt-md</b><span>Lo que esté grabando queda en cola</span></div><button class="boton" data-send="quit">Salir</button></div>
       </div>
+    </div>
+  </div>
+</section>
+
+<section id="dictado" hidden>
+  <div class="cabecera arrastre"><h2>Dictado</h2><span id="dic-fase"></span></div>
+  <div class="cuerpo">
+    <div class="grupo">
+      <h4>Cómo se dicta</h4>
+      <div class="filas">
+        <div class="fila"><div class="que"><b>Atajo</b><span id="dic-estado"></span></div><div class="atajo" id="dic-atajo"></div></div>
+        <div class="fila"><div class="que"><b>Modo activo</b><span id="dic-modos"></span></div><span class="valor" id="dic-modo"></span></div>
+        <div class="fila"><div class="que"><b>Vocabulario</b><span id="dic-vocab"></span></div><span class="valor" id="dic-vocab-n"></span><button class="boton" data-send="config">Editar</button></div>
+      </div>
+    </div>
+    <div class="grupo">
+      <h4>Historial</h4>
+      <div class="busca"><input id="buscar-dictado" type="search" placeholder="Buscar en lo dictado" autocomplete="off" spellcheck="false"></div>
+      <div class="filas" id="dictados"></div>
     </div>
   </div>
 </section>
@@ -261,7 +297,8 @@ const el = (tag, cls, text) => {
   return node;
 };
 
-const TABS = ['inicio', 'notas', 'grabaciones', 'resumen', 'config'];
+// Dictado came last, so ⌘1–⌘5 still open what they always opened.
+const TABS = ['inicio', 'notas', 'grabaciones', 'resumen', 'config', 'dictado'];
 function show(tab) {
   for (const name of TABS) $(name).hidden = name !== tab;
   for (const b of document.querySelectorAll('nav .tab')) b.setAttribute('aria-selected', String(b.dataset.tab === tab));
@@ -412,6 +449,35 @@ window.sttLibrary = (l) => {
   if (changed('recordings', l.recordings)) drawRecordings(l.recordings);
 };
 
+// The dictation history, newest first; the search runs here, on what came.
+let dictations = [];
+let dictationKey = '';
+function drawDictations() {
+  const q = $('buscar-dictado').value.trim().toLowerCase();
+  const shown = q ? dictations.filter((d) => [d.text, d.raw, d.app].join(' ').toLowerCase().includes(q)) : dictations;
+  $('n-dictados').textContent = dictations.length ? String(dictations.length) : '';
+  if (!shown.length) {
+    const empty = dictations.length ? 'Nada coincide.' : 'Todavía no hay dictados. Toca ' + (dictationKey || 'la tecla de dictado') + ' para empezar.';
+    $('dictados').replaceChildren(el('div', 'vacio', empty));
+    return;
+  }
+  $('dictados').replaceChildren(...shown.slice(0, 200).map((d) => {
+    const fila = el('div', 'fila');
+    const que = fila.appendChild(el('div', 'que'));
+    que.append(el('b', 'dicho', d.text), el('span', '', [d.at, d.app, d.mode, d.secs + ' s'].filter(Boolean).join(' · ')));
+    const copiar = fila.appendChild(el('button', 'boton', 'Copiar'));
+    copiar.onclick = () => send('dictation_copy:' + d.id);
+    const pegar = fila.appendChild(el('button', 'boton', 'Pegar'));
+    pegar.title = 'Lo pega en la app que estaba adelante de esta ventana';
+    pegar.onclick = () => send('dictation_paste:' + d.id);
+    return fila;
+  }));
+}
+$('buscar-dictado').oninput = drawDictations;
+window.sttDictations = (l) => {
+  if (changed('dictations', l)) { dictations = l; drawDictations(); }
+};
+
 // The summary is Markdown; only its paragraphs, lists and headings are kept.
 function summaryNodes(text) {
   const out = [];
@@ -501,6 +567,23 @@ window.sttRender = (s) => {
   for (const b of document.querySelectorAll('[data-remove-key]')) b.hidden = !s.has_key;
   $('cfg-notas').textContent = s.notes_dir || '';
   $('cfg-pill').textContent = s.pill ? 'Activada' : 'Desactivada';
+
+  const d = s.dictation;
+  if (dictationKey !== d.key) { dictationKey = d.key; drawDictations(); }
+  keycaps($('dic-atajo'), d.key.replace(' ', '+'));
+  $('dic-estado').textContent = !d.enabled ? 'Desactivado en config.toml'
+    : d.listening ? 'Toque: empieza y termina · Mantener: habla mientras la mantienes · Esc: cancela'
+    : 'No escucha el teclado: falta Monitoreo de entrada';
+  $('dic-modo').textContent = d.mode;
+  $('dic-modos').textContent = 'Modos en config.toml: ' + d.modes.join(', ');
+  $('dic-vocab').textContent = d.vocabulary.length ? d.vocabulary.join(', ') : 'Sin palabras; se importan con stt-md import-superwhisper';
+  $('dic-vocab-n').textContent = d.vocabulary.length + ' · ' + d.replacements + ' reemplazos';
+  $('dic-fase').textContent = s.dictado ? s.dictado.phase + ' ' + s.dictado.timer : '';
+
+  const p = s.permissions;
+  $('perm-mic').textContent = { ok: 'Permitido', denegado: 'Denegado', pendiente: 'Se pide al primer uso' }[p.mic] || p.mic;
+  $('perm-ax').textContent = p.ax ? 'Permitido' : 'Falta';
+  $('perm-input').textContent = p.input ? 'Permitido' : 'Falta';
 };
 
 send('ready');
