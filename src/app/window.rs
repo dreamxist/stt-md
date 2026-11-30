@@ -514,6 +514,13 @@ fn paint_backdrop(window: &Window, theme: Theme) {
     }
 }
 
+/// Where a pill goes: centred near the bottom of the screen the pointer is on.
+fn pill_position(target: &EventLoopWindowTarget<()>, margin: f64) -> Option<LogicalPosition<f64>> {
+    let (at, screen) = pointer_screen(target)?;
+    let (x, _) = centred(at, screen, PILL_SIZE);
+    Some(LogicalPosition::new(x, at.1 + screen.1 - PILL_SIZE.1 - margin))
+}
+
 pub struct AppWindow {
     // Before the window: fields drop in order, and the webview has to leave
     // its window while the window still exists.
@@ -686,11 +693,34 @@ pub struct Pill {
     // Same order as `AppWindow`, for the same reason.
     webview: WebView,
     window: Window,
+    /// How far from the bottom of the screen it sits.
+    margin: f64,
 }
 
 impl Pill {
     pub fn open(
         target: &EventLoopWindowTarget<()>,
+        on_message: impl Fn(String) + 'static,
+    ) -> anyhow::Result<Self> {
+        Self::build(target, PILL_MARGIN, on_message)
+    }
+
+    /// The pill of a dictation: what it is doing, and nothing to click.
+    ///
+    /// The text is about to be pasted into the app in front, so this window
+    /// must never become the one with the keyboard. It is never made key,
+    /// and it lets every click through to whatever is under it: a click on
+    /// a window of an app is what brings that app to the front.
+    pub fn open_dictation(target: &EventLoopWindowTarget<()>) -> anyhow::Result<Self> {
+        // Above the meeting pill, which may be up at the same time.
+        let pill = Self::build(target, PILL_MARGIN + PILL_SIZE.1 + 12.0, |_| {})?;
+        let _ = pill.window.set_ignore_cursor_events(true);
+        Ok(pill)
+    }
+
+    fn build(
+        target: &EventLoopWindowTarget<()>,
+        margin: f64,
         on_message: impl Fn(String) + 'static,
     ) -> anyhow::Result<Self> {
         let mut builder = WindowBuilder::new()
@@ -703,10 +733,8 @@ impl Pill {
             // It must not take the keyboard from the meeting.
             .with_focused(false)
             .with_visible(false);
-        if let Some((at, screen)) = pointer_screen(target) {
-            let (x, _) = centred(at, screen, PILL_SIZE);
-            let y = at.1 + screen.1 - PILL_SIZE.1 - PILL_MARGIN;
-            builder = builder.with_position(LogicalPosition::new(x, y));
+        if let Some(at) = pill_position(target, margin) {
+            builder = builder.with_position(at);
         }
         let window = builder.build(target)?;
         paint_backdrop(&window, window.theme());
@@ -715,12 +743,44 @@ impl Pill {
             .with_transparent(true)
             .with_ipc_handler(move |request: Request<String>| on_message(request.into_body()))
             .build(&window)?;
-        // Ordered front without activating: the app in front stays in front.
+        let pill = Self { webview, window, margin };
+        pill.order_front();
+        Ok(pill)
+    }
+
+    /// Ordered front without activating: the app in front stays in front.
+    /// Not tao's `set_visible`, which makes the window key.
+    fn order_front(&self) {
         unsafe {
-            let ns_window = window.ns_window() as *mut AnyObject;
+            let ns_window = self.window.ns_window() as *mut AnyObject;
             let _: () = msg_send![ns_window, orderFrontRegardless];
         }
-        Ok(Self { webview, window })
+    }
+
+    /// Back on screen, on the display the pointer is on now.
+    pub fn show(&self, target: &EventLoopWindowTarget<()>) {
+        if let Some(at) = pill_position(target, self.margin) {
+            self.window.set_outer_position(at);
+        }
+        self.order_front();
+    }
+
+    /// Off screen but alive: building the web view again for every
+    /// dictation would cost more than the dictation's own start.
+    pub fn hide(&self) {
+        unsafe {
+            let ns_window = self.window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, orderOut: std::ptr::null::<AnyObject>()];
+        }
+    }
+
+    /// What the dictation is doing: "escuchando" with its timer, then
+    /// "transcribiendo" and "puliendo".
+    pub fn dictation(&self, stage: &str, timer: &str) {
+        let state = serde_json::json!({ "stage": stage, "timer": timer });
+        let _ = self
+            .webview
+            .evaluate_script(&format!("window.sttDictation && window.sttDictation({state});"));
     }
 
     pub fn id(&self) -> WindowId {

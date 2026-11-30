@@ -58,3 +58,14 @@ pub fn window_size_file() -> PathBuf {
 pub fn socket_path() -> PathBuf {
     app_support_dir().join("stt-md.sock")
 }
+
+/// The dictation history and, for a few days, its audio.
+pub fn dictation_dir() -> PathBuf {
+    subdir("dictation")
+}
+
+/// The dictation mode last picked in the window; like the capture mode, it
+/// lives outside `config.toml` so picking it does not rewrite that file.
+pub fn dictation_mode_file() -> PathBuf {
+    app_support_dir().join("dictation_mode")
+}

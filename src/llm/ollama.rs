@@ -10,7 +10,8 @@ struct GenerateRequest<'a> {
     model: &'a str,
     prompt: &'a str,
     stream: bool,
-    format: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<&'a str>,
     options: OllamaOptions,
 }
 
@@ -26,8 +27,17 @@ struct GenerateResponse {
 }
 
 pub fn generate_json(prompt: &str, model: &str, base_url: &str) -> Result<String> {
+    generate(prompt, model, base_url, Some("json"), Duration::from_secs(600))
+}
+
+/// Plain text out, for the dictation cleanup.
+pub fn generate_text(prompt: &str, model: &str, base_url: &str, timeout: Duration) -> Result<String> {
+    generate(prompt, model, base_url, None, timeout)
+}
+
+fn generate(prompt: &str, model: &str, base_url: &str, format: Option<&str>, timeout: Duration) -> Result<String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(600))
+        .timeout(timeout)
         .build()?;
 
     let url = format!("{base_url}/api/generate");
@@ -35,7 +45,7 @@ pub fn generate_json(prompt: &str, model: &str, base_url: &str) -> Result<String
         model,
         prompt,
         stream: false,
-        format: "json",
+        format,
         options: OllamaOptions {
             temperature: 0.2,
             // A 30-min meeting transcribes to ~40 KB, and the prompt adds the

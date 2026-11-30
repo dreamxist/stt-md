@@ -56,12 +56,49 @@ impl WhisperEngine {
         initial_prompt: Option<&str>,
         on_window: &mut dyn FnMut(usize, usize),
     ) -> Result<Vec<TranscriptSegment>> {
+        self.decode(samples_16k_mono, speech_windows(samples_16k_mono), language, initial_prompt, on_window)
+    }
+
+    /// A dictation: the same decode, for audio that may be one short phrase.
+    ///
+    /// A meeting window with under a second of voice is a cough or a chair
+    /// and is skipped, and the quiet at its edges is trimmed against the
+    /// recording's own noise floor. A dictation is someone who pressed a key
+    /// to talk: "sí, dale" has to come out, and in ten seconds of nothing but
+    /// speech that floor is speech too, so trimming by it would eat soft
+    /// syllables. Anything with a little voice in it is decoded whole.
+    pub fn transcribe_dictation(
+        &self,
+        samples_16k_mono: &[f32],
+        language: &str,
+        initial_prompt: Option<&str>,
+    ) -> Result<String> {
+        let windows = if samples_16k_mono.len() > MAX_WINDOW {
+            speech_windows(samples_16k_mono)
+        } else {
+            let voiced = frame_rms(samples_16k_mono).iter().filter(|r| **r > SILENCE_FLOOR_RMS).count();
+            match voiced >= MIN_VOICED_FRAMES_DICTATION {
+                true => vec![(0, samples_16k_mono.len())],
+                false => Vec::new(),
+            }
+        };
+        let segments = self.decode(samples_16k_mono, windows, language, initial_prompt, &mut |_, _| {})?;
+        Ok(segments.iter().map(|s| s.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "))
+    }
+
+    fn decode(
+        &self,
+        samples_16k_mono: &[f32],
+        windows: Vec<(usize, usize)>,
+        language: &str,
+        initial_prompt: Option<&str>,
+        on_window: &mut dyn FnMut(usize, usize),
+    ) -> Result<Vec<TranscriptSegment>> {
         let prompt = initial_prompt.unwrap_or(DEFAULT_INITIAL_PROMPT);
         let mut state = self.ctx.create_state()?;
         let mut segments = Vec::new();
         let mut dropped = 0usize;
 
-        let windows = speech_windows(samples_16k_mono);
         let total = windows.len();
         for (done, (start, end)) in windows.into_iter().enumerate() {
             let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -75,7 +112,15 @@ impl WhisperEngine {
             params.set_n_threads(num_cpus_for_whisper());
             params.set_initial_prompt(prompt);
 
-            state.full(params, &samples_16k_mono[start..end])?;
+            // whisper.cpp refuses less than a second of audio outright.
+            let window = &samples_16k_mono[start..end];
+            if window.len() < MIN_DECODE_SAMPLES {
+                let mut padded = window.to_vec();
+                padded.resize(MIN_DECODE_SAMPLES, 0.0);
+                state.full(params, &padded)?;
+            } else {
+                state.full(params, window)?;
+            }
 
             let offset_ms = (start as i64 * 1000) / SAMPLE_RATE as i64;
             for i in 0..state.full_n_segments() {
@@ -126,6 +171,10 @@ const SILENCE_FLOOR_RMS: f32 = 0.0056;
 /// Voiced frames a window needs to be worth decoding (1 s): a cough, a door
 /// or a chair isn't speech.
 const MIN_VOICED_FRAMES: usize = 50;
+/// The same for a dictation (0.2 s): one word is a dictation.
+const MIN_VOICED_FRAMES_DICTATION: usize = 10;
+/// The shortest buffer whisper.cpp decodes, with some margin (1.1 s).
+const MIN_DECODE_SAMPLES: usize = SAMPLE_RATE + SAMPLE_RATE / 10;
 /// Quiet kept on each side of a window's speech (0.5 s), so a soft first or
 /// last syllable below the threshold is not cut off.
 const EDGE_PAD_FRAMES: usize = 25;

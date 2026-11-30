@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::dictation::settings::DictationConfig;
 use crate::paths;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +105,11 @@ pub struct Config {
     /// pill with the timer, the input level and a stop button.
     #[serde(default)]
     pub recording_pill: bool,
+
+    /// System-wide dictation. A table, so it stays the last field: TOML
+    /// wants a table after every plain value.
+    #[serde(default)]
+    pub dictation: DictationConfig,
 }
 
 fn default_true() -> bool {
@@ -165,6 +171,7 @@ impl Default for Config {
             auto_stop_silence_min: default_auto_stop_silence_min(),
             keep_recordings_days: None,
             recording_pill: false,
+            dictation: DictationConfig::default(),
         }
     }
 }
@@ -185,6 +192,35 @@ impl Config {
             .into_iter()
             .chain(std::iter::once(self.ollama_model.clone()))
             .collect()
+    }
+
+    /// Models to try for the dictation cleanup, preferred first: the one
+    /// named for dictation, then whatever summarizes meetings.
+    pub fn dictation_models(&self) -> Vec<String> {
+        self.dictation_models_given(crate::api_key::gemini_key().is_some())
+    }
+
+    fn dictation_models_given(&self, has_gemini_key: bool) -> Vec<String> {
+        let mut models: Vec<String> = self.dictation.llm_model.clone().into_iter().collect();
+        for model in self.summary_models_given(has_gemini_key) {
+            if !models.contains(&model) {
+                models.push(model);
+            }
+        }
+        // Without a key a Gemini model can only fail, a second at a time.
+        models.retain(|m| has_gemini_key || !m.starts_with("gemini-"));
+        models
+    }
+
+    /// The whisper model for dictation: its own when the file is there, the
+    /// meeting model otherwise, so dictation works before anything else is
+    /// downloaded.
+    pub fn dictation_whisper_model_path(&self) -> PathBuf {
+        let own = paths::models_dir().join(&self.dictation.whisper_model_filename);
+        match own.is_file() {
+            true => own,
+            false => self.whisper_model_path(),
+        }
     }
 
     /// Checks what a recording will need before one is made: the whisper
@@ -284,6 +320,26 @@ mod tests {
     }
 
     #[test]
+    fn the_dictation_cleanup_tries_its_own_model_first_and_skips_gemini_without_a_key() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.dictation_models_given(false), vec!["qwen2.5:7b"]);
+        assert_eq!(
+            cfg.dictation_models_given(true),
+            vec![crate::llm::gemini::DEFAULT_MODEL, "qwen2.5:7b"]
+        );
+        cfg.dictation.llm_model = Some("gemini-rapido".into());
+        cfg.summary_model = Some("gemini-3.8-flash".into());
+        assert_eq!(
+            cfg.dictation_models_given(true),
+            vec!["gemini-rapido", "gemini-3.8-flash", "qwen2.5:7b"]
+        );
+        assert_eq!(cfg.dictation_models_given(false), vec!["qwen2.5:7b"]);
+        // Named twice, tried once.
+        cfg.dictation.llm_model = Some("qwen2.5:7b".into());
+        assert_eq!(cfg.dictation_models_given(false), vec!["qwen2.5:7b"]);
+    }
+
+    #[test]
     fn a_config_written_before_the_new_settings_gets_their_defaults() {
         let cfg: Config = toml::from_str(
             r#"
@@ -298,6 +354,7 @@ whisper_model_filename = "ggml-large-v3-turbo.bin"
         assert_eq!(cfg.auto_stop_silence_min, 15);
         assert_eq!(cfg.keep_recordings_days, None);
         assert!(!cfg.recording_pill);
+        assert_eq!(cfg.dictation, DictationConfig::default());
     }
 
     #[test]
@@ -340,5 +397,6 @@ whisper_model_filename = "ggml-large-v3-turbo.bin"
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.output_mode, cfg.output_mode);
         assert_eq!(back.whisper_language, cfg.whisper_language);
+        assert_eq!(back.dictation, cfg.dictation);
     }
 }

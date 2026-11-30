@@ -161,3 +161,28 @@ pub fn remote_voice_missing(minutes: u64) {
         ),
     );
 }
+
+pub fn dictation_on_pasteboard() {
+    notify(
+        "Dictado listo en el portapapeles",
+        "Falta el permiso de Accesibilidad para pegarlo solo. Pégalo con ⌘V; también quedó en el historial de Dictado.",
+    );
+}
+
+pub fn dictation_failed(err: &str) {
+    notify(
+        "No se pudo transcribir el dictado",
+        &format!("El audio quedó guardado en el historial de Dictado. {err}"),
+    );
+}
+
+pub fn dictation_unavailable(err: &str) {
+    notify("No se pudo empezar el dictado", err);
+}
+
+pub fn dictation_raw(reason: &str) {
+    notify(
+        "Dictado pegado sin pulir",
+        &format!("El modelo no respondió, así que se pegó la transcripción tal cual. {reason}"),
+    );
+}
