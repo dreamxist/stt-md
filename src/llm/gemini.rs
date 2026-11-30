@@ -274,7 +274,7 @@ mod tests {
         assert_eq!(low["generationConfig"]["thinkingConfig"], serde_json::json!({ "thinkingLevel": "LOW" }));
         // A model that takes no level still gets the ceiling.
         let none = serde_json::to_value(body("Limpia.", false, Some(quick(Level::Default)))).unwrap();
-        assert_eq!(none["generationConfig"], serde_json::json!({ "temperature": 0.2, "maxOutputTokens": 900 }));
+        assert_eq!(none["generationConfig"], serde_json::json!({ "temperature": 0.2f32, "maxOutputTokens": 900 }));
     }
 
     #[test]
