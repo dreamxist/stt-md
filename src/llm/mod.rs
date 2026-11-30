@@ -1,5 +1,6 @@
 pub mod gemini;
 pub mod ollama;
+pub mod models;
 pub mod openai;
 pub mod prompts;
 pub mod provider;

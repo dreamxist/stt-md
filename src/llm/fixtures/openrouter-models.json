@@ -1,0 +1,62 @@
+{
+  "data": [
+    {
+      "id": "deepseek/prueba-flash",
+      "name": "DeepSeek: Prueba Flash",
+      "created": 1790000300,
+      "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+      "supported_parameters": ["max_tokens", "reasoning", "temperature"],
+      "reasoning": { "mandatory": false, "default_enabled": true, "supported_efforts": ["high", "low", "none"] }
+    },
+    {
+      "id": "deepseek/prueba-flash:batch",
+      "name": "DeepSeek: Prueba Flash (batch)",
+      "created": 1790000300,
+      "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+      "reasoning": { "mandatory": false }
+    },
+    {
+      "id": "qwen/prueba-instruct",
+      "name": "Qwen: Prueba Instruct",
+      "created": 1790000100,
+      "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+      "supported_parameters": ["max_tokens", "temperature"],
+      "reasoning": null
+    },
+    {
+      "id": "z-ai/prueba-prime",
+      "name": "Z.ai: Prueba Prime",
+      "created": 1790000400,
+      "architecture": { "input_modalities": ["text", "image"], "output_modalities": ["text"] },
+      "reasoning": { "mandatory": true, "default_enabled": true, "supported_efforts": ["max", "high", "low"] }
+    },
+    {
+      "id": "moonshotai/prueba-k",
+      "name": "MoonshotAI: Prueba K",
+      "created": 1790000200,
+      "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] }
+    },
+    {
+      "id": "qwen/prueba-imagen",
+      "name": "Qwen: Prueba Imagen",
+      "created": 1790000500,
+      "architecture": { "input_modalities": ["text"], "output_modalities": ["image"] },
+      "reasoning": null
+    },
+    {
+      "id": "~deepseek/prueba-latest",
+      "name": "DeepSeek: latest",
+      "created": 1790000600,
+      "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+      "reasoning": null
+    },
+    {
+      "id": "otrolab/prueba-mini",
+      "name": "OtroLab: Prueba Mini",
+      "created": 1790000700,
+      "architecture": { "input_modalities": ["text"], "output_modalities": ["text"] },
+      "reasoning": null
+    },
+    { "name": "sin id" }
+  ]
+}
