@@ -195,6 +195,10 @@ impl Worker {
         if let Err(e) = self.history.append(&entry) {
             eprintln!("[stt-md] dictation history not written: {e:#}");
         }
+        // The app stays open for weeks; startup alone would never expire audio.
+        if let Err(e) = self.history.sweep_audio(d.keep_audio_days, Local::now()) {
+            eprintln!("[stt-md] dictation audio sweep failed: {e:#}");
+        }
         let outcome = paste(&text, &cfg, run.target_pid);
         println!(
             "[stt-md] dictation {}: {:.1}s of audio, mode {}, raw in {raw_ms} ms, final in {clean_ms} ms ({}), pasted in {} ms, {:?}",
