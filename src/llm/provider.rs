@@ -112,7 +112,8 @@ impl Backend {
     pub fn key_name(&self) -> Option<&str> {
         match self {
             Self::Gemini { .. } => Some("gemini"),
-            Self::OpenAi { name, .. } if !is_local(name) => Some(name),
+            // Local by where it runs, whatever the config calls it.
+            Self::OpenAi { name, base_url, .. } if !is_local(&provider_name(base_url)) => Some(name),
             Self::OpenAi { .. } | Self::Ollama { .. } => None,
         }
     }
@@ -224,6 +225,7 @@ model = "gemini-de-prueba"
         assert_eq!(Backend::Gemini { model: "m".into() }.key_name(), Some("gemini"));
         assert_eq!(openai("openrouter.ai", "https://openrouter.ai/api/v1", "m").key_name(), Some("openrouter.ai"));
         assert_eq!(openai("localhost", "http://localhost:11434/v1", "m").key_name(), None);
+        assert_eq!(openai("mi-ollama", "http://127.0.0.1:11434/v1", "m").key_name(), None);
         assert_eq!(Backend::Ollama { url: "http://localhost:11434".into(), model: "m".into() }.key_name(), None);
         let other = openai("api.x.ai", "https://api.x.ai/v1", "a").with_model("b");
         assert_eq!((other.model(), other.provider_label().as_str()), ("b", "api.x.ai"));

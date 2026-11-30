@@ -83,7 +83,10 @@ impl Store {
     /// Newest first. Lines that do not parse (a write cut short by a crash)
     /// are skipped.
     pub fn load(&self) -> Vec<Entry> {
-        let text = std::fs::read_to_string(self.file()).unwrap_or_default();
+        // Lossy: a write cut short in the middle of an accented letter must
+        // cost that one line, not every dictation in the file.
+        let bytes = std::fs::read(self.file()).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
         let mut entries: Vec<Entry> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
         entries.sort_by(|a, b| b.at.cmp(&a.at));
         entries

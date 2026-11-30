@@ -892,6 +892,14 @@ impl App {
     /// stream on the microphone and never touches the meeting's session.
     fn start_dictation(&mut self) {
         let cfg = self.config();
+        // The listener was installed at launch; the config may have turned
+        // dictation off since.
+        if !cfg.dictation.enabled {
+            if let Some(hotkey) = &self.dictation_hotkey {
+                hotkey.reset();
+            }
+            return;
+        }
         let picked = std::fs::read_to_string(paths::dictation_mode_file()).ok();
         // Asked now, while the app the text is meant for is still in front.
         let front = dictation_os::frontmost_app();
