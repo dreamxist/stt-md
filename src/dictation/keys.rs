@@ -32,6 +32,9 @@ mod device_flag {
     pub const LEFT_OPTION: u64 = 0x0000_0020;
     pub const RIGHT_OPTION: u64 = 0x0000_0040;
     pub const RIGHT_CONTROL: u64 = 0x0000_2000;
+    /// Fn is left out: macOS sets it for arrow and function keys too.
+    pub const ALL_MODIFIERS: u64 =
+        LEFT_CONTROL | LEFT_SHIFT | RIGHT_SHIFT | LEFT_COMMAND | RIGHT_COMMAND | LEFT_OPTION | RIGHT_OPTION | RIGHT_CONTROL;
     /// `kCGEventFlagMaskSecondaryFn`.
     pub const FUNCTION: u64 = 0x0080_0000;
 }
@@ -163,7 +166,12 @@ pub enum KeyEvent {
 pub fn classify(event_type: u32, keycode: u16, flags: u64, trigger: TriggerKey) -> Option<KeyEvent> {
     match event_type {
         event_type::FLAGS_CHANGED if keycode == trigger.keycode() => {
-            if flags & trigger.device_flag() != 0 {
+            // Shift (or any other modifier) already held: ⇧⌘ is the start
+            // of a shortcut, not a dictation.
+            let others = device_flag::ALL_MODIFIERS & !trigger.device_flag();
+            if flags & trigger.device_flag() != 0 && flags & others != 0 {
+                Some(KeyEvent::Other)
+            } else if flags & trigger.device_flag() != 0 {
                 Some(KeyEvent::TriggerDown)
             } else {
                 Some(KeyEvent::TriggerUp)
@@ -306,6 +314,20 @@ mod tests {
         assert_eq!(classify(fc, keycode::LEFT_COMMAND, LCMD_DOWN_FLAGS, t), Some(Other));
         // Left Command still held while the right one is released.
         assert_eq!(classify(fc, keycode::RIGHT_COMMAND, LCMD_DOWN_FLAGS, t), Some(TriggerUp));
+    }
+
+    #[test]
+    fn the_trigger_pressed_while_another_modifier_is_held_is_not_a_dictation() {
+        let t = TriggerKey::RightCommand;
+        let fc = event_type::FLAGS_CHANGED;
+        let shift = 0x0002_0000 | device_flag::LEFT_SHIFT;
+        assert_eq!(classify(fc, keycode::RIGHT_COMMAND, RCMD_DOWN_FLAGS | shift, t), Some(Other));
+        assert_eq!(classify(fc, keycode::RIGHT_COMMAND, RCMD_DOWN_FLAGS | LCMD_DOWN_FLAGS, t), Some(Other));
+        assert_eq!(classify(fc, keycode::RIGHT_COMMAND, shift, t), Some(TriggerUp));
+        let mut s = Shortcut::new(300);
+        assert_eq!(s.on_event(Other, 0), None);
+        assert_eq!(s.on_event(TriggerUp, 100), None);
+        assert!(s.is_idle());
     }
 
     #[test]
