@@ -620,6 +620,12 @@ fn run() -> anyhow::Result<()> {
             let _ = proxy.send_event(());
         }
     };
+    let notifications_rx = notifications::route_to_main_thread({
+        let proxy = proxy.clone();
+        move || {
+            let _ = proxy.send_event(());
+        }
+    });
     // Accessory = sin ícono en el Dock ni en Cmd-Tab; solo vive en la menubar.
     // tao fuerza Regular por defecto, pisando el LSUIElement del Info.plist.
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
@@ -838,6 +844,7 @@ fn run() -> anyhow::Result<()> {
             }
             _ => return,
         }
+        notifications::show_pending(&notifications_rx);
         if app.tick(target) {
             *control_flow = ControlFlow::Exit;
             return;

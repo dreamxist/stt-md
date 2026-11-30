@@ -1,8 +1,51 @@
 use std::time::{Duration, Instant};
 
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
 
+/// A notification waiting for the main thread.
+pub struct Pending {
+    summary: String,
+    body: String,
+}
+
+struct MainThread {
+    tx: Sender<Pending>,
+    wake: Box<dyn Fn() + Send>,
+}
+
+static MAIN_THREAD: Mutex<Option<MainThread>> = Mutex::new(None);
+
+/// On macOS 26, showing a notification from a worker thread leaves the tray
+/// icon visible but its menu never opens again for the life of the process.
+/// Once this is called, every notification is queued and woken over to the
+/// main loop, which shows it with `show_pending`. The CLIs never call it and
+/// keep showing notifications where they are raised.
+pub fn route_to_main_thread(wake: impl Fn() + Send + 'static) -> Receiver<Pending> {
+    let (tx, rx) = unbounded();
+    *MAIN_THREAD.lock() = Some(MainThread { tx, wake: Box::new(wake) });
+    rx
+}
+
+/// Main thread only.
+pub fn show_pending(rx: &Receiver<Pending>) {
+    while let Ok(pending) = rx.try_recv() {
+        show(&pending.summary, &pending.body);
+    }
+}
+
 fn notify(summary: &str, body: &str) {
+    if let Some(main) = MAIN_THREAD.lock().as_ref() {
+        let pending = Pending { summary: summary.to_string(), body: body.to_string() };
+        if main.tx.send(pending).is_ok() {
+            (main.wake)();
+            return;
+        }
+    }
+    show(summary, body);
+}
+
+fn show(summary: &str, body: &str) {
     let _ = notify_rust::Notification::new()
         .summary(summary)
         .body(body)
