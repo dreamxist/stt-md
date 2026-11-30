@@ -2,7 +2,7 @@
 //! separate from the meeting history: a dictation is not a note, and a
 //! failed paste must still leave the text somewhere it can be copied from.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -55,12 +55,25 @@ impl HistoryStore {
         }
         let mut line = serde_json::to_string(entry)?;
         line.push('\n');
+        // A crash mid-write leaves a line without its newline; starting a
+        // fresh one keeps this entry from being glued to it and skipped.
+        if self.ends_torn() {
+            line.insert(0, '\n');
+        }
         let mut f = private_file()
             .append(true)
             .open(&self.path)
             .with_context(|| format!("could not open {}", self.path.display()))?;
         f.write_all(line.as_bytes())?;
         Ok(())
+    }
+
+    fn ends_torn(&self) -> bool {
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return false;
+        };
+        let mut last = [0u8];
+        f.seek(SeekFrom::End(-1)).is_ok() && f.read_exact(&mut last).is_ok() && last[0] != b'\n'
     }
 
     /// Newest first. Lines that do not parse (a crash mid-write) are skipped
@@ -176,6 +189,17 @@ mod tests {
         assert_eq!(all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["b", "a"]);
         assert_eq!(store.get("a").unwrap().text, "Primero");
         assert!(store.get("zzz").is_none());
+    }
+
+    #[test]
+    fn a_torn_last_line_does_not_swallow_the_next_entry() {
+        let dir = tmp_dir("torn");
+        let path = dir.join("history.jsonl");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"{\"id\":\"half").unwrap();
+        let store = HistoryStore::new(path);
+        store.append(&entry("c", Local::now(), "Entero")).unwrap();
+        assert_eq!(store.load().iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["c"]);
     }
 
     #[test]
