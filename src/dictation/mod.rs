@@ -91,6 +91,7 @@ struct WindowItem<'a> {
 struct Active {
     capture: Capture,
     context: AppContext,
+    pid: Option<i32>,
     confirmed: bool,
 }
 
@@ -311,10 +312,10 @@ impl Dictation {
             Action::Begin => {
                 // The app in front now is where the text goes, whatever is in
                 // front when it is done.
-                let (context, _) = macos::frontmost(cfg.dictation.send_selected_text);
+                let (context, pid) = macos::frontmost(cfg.dictation.send_selected_text);
                 match Capture::start() {
                     Ok(capture) => {
-                        self.active = Some(Active { capture, context, confirmed: false });
+                        self.active = Some(Active { capture, context, pid, confirmed: false });
                         let _ = self.worker.send(Job::Warm(cfg.clone()));
                     }
                     Err(e) => {
@@ -354,6 +355,7 @@ impl Dictation {
                     samples,
                     sample_rate,
                     context: active.context,
+                    target_pid: active.pid,
                     mode: cfg.dictation.active_mode(),
                     cfg: cfg.clone(),
                     released,

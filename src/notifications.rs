@@ -171,7 +171,7 @@ pub fn dictation_failed(err: &str) {
 pub fn dictation_on_pasteboard() {
     notify(
         "Dictado copiado",
-        "No se pudo pegar: falta el permiso de Accesibilidad. El texto quedó en el portapapeles (⌘V) y en Dictado.",
+        "No se pegó (falta el permiso de Accesibilidad o cambiaste de app). El texto quedó en el portapapeles (⌘V) y en Dictado.",
     );
 }
 

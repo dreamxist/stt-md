@@ -33,6 +33,8 @@ pub struct Run {
     pub samples: Vec<f32>,
     pub sample_rate: u32,
     pub context: AppContext,
+    /// The app the dictation started in; the text is only pasted there.
+    pub target_pid: Option<i32>,
     pub mode: Mode,
     pub cfg: Arc<Config>,
     pub released: Instant,
@@ -95,7 +97,7 @@ impl Worker {
                 Ok(Job::Run(run)) => self.dictate(*run),
                 Ok(Job::Paste { text, after, cfg }) => {
                     std::thread::sleep(after);
-                    let outcome = paste(&text, &cfg);
+                    let outcome = paste(&text, &cfg, None);
                     (self.on_event)(Event::Pasted(outcome));
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -191,7 +193,7 @@ impl Worker {
         if let Err(e) = self.history.append(&entry) {
             eprintln!("[stt-md] dictation history not written: {e:#}");
         }
-        let outcome = paste(&text, &cfg);
+        let outcome = paste(&text, &cfg, run.target_pid);
         println!(
             "[stt-md] dictation {}: {:.1}s of audio, mode {}, raw in {raw_ms} ms, final in {clean_ms} ms ({}), pasted in {} ms, {:?}",
             run.id,
@@ -226,9 +228,15 @@ fn clean(raw: &str, run: &Run, cfg: &Config) -> Option<(String, String)> {
     }
 }
 
-fn paste(text: &str, cfg: &Config) -> PasteOutcome {
+fn paste(text: &str, cfg: &Config, target_pid: Option<i32>) -> PasteOutcome {
+    // He switched apps while it was being transcribed: ⌘V would land in the
+    // wrong window, so the text waits on the pasteboard instead.
+    let moved = target_pid.is_some_and(|pid| super::macos::frontmost(false).1 != Some(pid));
+    if moved {
+        println!("[stt-md] dictation: the app in front changed, left on the pasteboard");
+    }
     let opts = InsertOptions {
-        paste: cfg.dictation.paste,
+        paste: cfg.dictation.paste && !moved,
         restore: cfg.dictation.restore_clipboard,
         settle: PASTE_SETTLE,
     };
