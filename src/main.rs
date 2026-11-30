@@ -1872,7 +1872,10 @@ impl App {
     /// Writes the choice to `[dictation.llm]` in the config file, the same
     /// place a hand edit would go, and takes it up at once.
     fn set_dictation_llm(&mut self, preset: Preset, model: &str) {
+        // The file itself, not a link to it: moving the new one over a
+        // link would cut the config loose from where it is really kept.
         let path = Config::config_path();
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
         let written = std::fs::read_to_string(&path)
             .map_err(anyhow::Error::from)
             .and_then(|text| dictation::settings::set_llm(&text, &preset.endpoint(model)))
