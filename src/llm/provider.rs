@@ -178,7 +178,7 @@ fn is_loopback(host: &str) -> bool {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => host.split(':').next().unwrap_or(""),
     };
-    matches!(name, "localhost" | "127.0.0.1" | "::1")
+    name == "localhost" || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn host(base_url: &str) -> String {
@@ -222,6 +222,8 @@ mod tests {
         };
         assert!(target("http://localhost:11434/v1").resolve().is_ok());
         assert!(target("http://[::1]:11434/v1").resolve().is_ok());
+        assert!(target("http://[0:0:0:0:0:0:0:1]:11434/v1").resolve().is_ok());
+        assert!(target("http://127.0.0.2:11434/v1").resolve().is_ok());
         assert!(target("https://api.example.test/v1").resolve().is_ok());
         assert!(target("http://api.example.test/v1").resolve().is_err());
         assert!(target("http://localhost.example.test/v1").resolve().is_err());
