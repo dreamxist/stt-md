@@ -11,6 +11,7 @@ pub const DEFAULT_INITIAL_PROMPT: &str =
 
 pub struct WhisperEngine {
     ctx: WhisperContext,
+    min_voiced_frames: usize,
 }
 
 impl WhisperEngine {
@@ -25,7 +26,14 @@ impl WhisperEngine {
         let params = WhisperContextParameters::default();
         let ctx = WhisperContext::new_with_params(model_str, params)
             .with_context(|| format!("failed to load whisper model at {model_str}"))?;
-        Ok(Self { ctx })
+        Ok(Self { ctx, min_voiced_frames: MIN_VOICED_FRAMES })
+    }
+
+    /// A dictation is speech he chose to record, so a one-word «sí» counts;
+    /// meetings keep the full second that filters out coughs and doors.
+    pub fn with_min_voiced_ms(mut self, ms: u64) -> Self {
+        self.min_voiced_frames = (ms as usize / 20).max(1);
+        self
     }
 
     /// Transcribe 16kHz mono f32 samples. `language` is a whisper.cpp language
@@ -61,7 +69,7 @@ impl WhisperEngine {
         let mut segments = Vec::new();
         let mut dropped = 0usize;
 
-        let windows = speech_windows(samples_16k_mono);
+        let windows = speech_windows(samples_16k_mono, self.min_voiced_frames);
         let total = windows.len();
         for (done, (start, end)) in windows.into_iter().enumerate() {
             let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -112,7 +120,7 @@ impl WhisperEngine {
 /// How many windows [`WhisperEngine::transcribe`] will decode for this audio:
 /// the unit its progress is counted in.
 pub fn speech_window_count(samples_16k_mono: &[f32]) -> usize {
-    speech_windows(samples_16k_mono).len()
+    speech_windows(samples_16k_mono, MIN_VOICED_FRAMES).len()
 }
 
 const SAMPLE_RATE: usize = 16_000;
@@ -140,7 +148,7 @@ fn frame_rms(samples: &[f32]) -> Vec<f32> {
 /// Splits the buffer into windows no longer than `MAX_WINDOW`, cutting at the
 /// quietest frame between `MIN_WINDOW` and `MAX_WINDOW` so words aren't split,
 /// and drops windows with no frame above the speech threshold.
-fn speech_windows(samples: &[f32]) -> Vec<(usize, usize)> {
+fn speech_windows(samples: &[f32], min_voiced: usize) -> Vec<(usize, usize)> {
     let rms = frame_rms(samples);
     if rms.is_empty() {
         return Vec::new();
@@ -166,7 +174,7 @@ fn speech_windows(samples: &[f32]) -> Vec<(usize, usize)> {
         };
         let is_voiced = |r: &f32| *r > threshold;
         let voiced = rms[start..end].iter().filter(|r| is_voiced(r)).count();
-        if voiced >= MIN_VOICED_FRAMES {
+        if voiced >= min_voiced {
             // Hand whisper the speech, not the silence around it. A window
             // that opens with ten quiet seconds comes back with its first
             // segment stamped at the start of the window, which put the
@@ -546,7 +554,7 @@ mod tests {
         let mut audio = tone(40.0);
         audio.extend(vec![0.0; 60 * SAMPLE_RATE]);
         audio.extend(tone(10.0));
-        let windows = speech_windows(&audio);
+        let windows = speech_windows(&audio, MIN_VOICED_FRAMES);
         assert!(windows.iter().all(|(s, e)| e - s <= MAX_WINDOW));
         let covered: usize = windows.iter().map(|(s, e)| e - s).sum();
         assert!(covered < 80 * SAMPLE_RATE, "silence was not skipped: {covered}");
@@ -561,7 +569,7 @@ mod tests {
         let mut audio = vec![0.0; 10 * SAMPLE_RATE];
         audio.extend(tone(5.0));
         audio.extend(vec![0.0; 10 * SAMPLE_RATE]);
-        let windows = speech_windows(&audio);
+        let windows = speech_windows(&audio, MIN_VOICED_FRAMES);
         assert_eq!(windows.len(), 1);
         let (start, end) = windows[0];
         let secs = |samples: usize| samples as f32 / SAMPLE_RATE as f32;
@@ -571,8 +579,8 @@ mod tests {
 
     #[test]
     fn speech_windows_empty_for_silence() {
-        assert!(speech_windows(&vec![0.0; 120 * SAMPLE_RATE]).is_empty());
-        assert!(speech_windows(&[]).is_empty());
+        assert!(speech_windows(&vec![0.0; 120 * SAMPLE_RATE], MIN_VOICED_FRAMES).is_empty());
+        assert!(speech_windows(&[], MIN_VOICED_FRAMES).is_empty());
     }
 
     #[test]

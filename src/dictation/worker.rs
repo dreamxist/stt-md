@@ -24,6 +24,8 @@ use crate::transcription::whisper::{DEFAULT_INITIAL_PROMPT, WhisperEngine};
 const MIN_AUDIO: Duration = Duration::from_millis(400);
 /// How long the app in front gets to read the pasteboard after ⌘V.
 const PASTE_SETTLE: Duration = Duration::from_millis(300);
+/// Voiced audio a dictation needs before whisper is run: a short reply.
+const MIN_VOICED_MS: u64 = 200;
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(8);
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -118,7 +120,7 @@ impl Worker {
         if stale {
             self.engine = None;
             let t = Instant::now();
-            let engine = WhisperEngine::load(&path)?;
+            let engine = WhisperEngine::load(&path)?.with_min_voiced_ms(MIN_VOICED_MS);
             println!(
                 "[stt-md] dictation: loaded {} in {} ms",
                 path.file_name().unwrap_or_default().to_string_lossy(),
