@@ -149,7 +149,17 @@ pub fn set_flag(config: &str, key: &str, on: bool) -> Result<String> {
         doc["dictation"] = Item::Table(Table::new());
     }
     let dictation = doc["dictation"].as_table_like_mut().context("«dictation» no es una tabla")?;
-    dictation.insert(key, toml_edit::value(on));
+    match dictation.get_mut(key).and_then(Item::as_value_mut) {
+        // In place, so a comment written after the value stays with it.
+        Some(value) => {
+            let decor = value.decor().clone();
+            *value = on.into();
+            *value.decor_mut() = decor;
+        }
+        None => {
+            dictation.insert(key, toml_edit::value(on));
+        }
+    }
     Ok(doc.to_string())
 }
 
@@ -256,6 +266,9 @@ mod tests {
         let off = set_flag(&on, "show_raw_in_pill", false).unwrap();
         assert!(!parse(&off).show_raw_in_pill);
         assert_eq!(off.matches("show_raw_in_pill").count(), 1);
+        // A comment beside the value is the owner's, and stays.
+        let noted = set_flag("[dictation]\nshow_raw_in_pill = false # solo en casa\n", "show_raw_in_pill", true).unwrap();
+        assert_eq!(noted, "[dictation]\nshow_raw_in_pill = true # solo en casa\n");
         // No table yet, and a file that is not TOML.
         assert!(parse(&set_flag("", "show_raw_in_pill", true).unwrap()).show_raw_in_pill);
         assert!(set_flag("esto no es = = toml", "show_raw_in_pill", true).is_err());

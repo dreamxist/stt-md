@@ -56,7 +56,11 @@ impl EngineCache {
     /// Lets the model go once it has not been used for `idle`. Returns
     /// whether it was unloaded now.
     pub fn unload_if_idle(&self, idle: Duration) -> bool {
-        let mut loaded = self.loaded.lock();
+        // Asked from the main loop, which must not wait: a lock that is
+        // held means a model is being loaded or looked up, so it is in use.
+        let Some(mut loaded) = self.loaded.try_lock() else {
+            return false;
+        };
         let stale = loaded.as_ref().is_some_and(|l| l.last_used.elapsed() >= idle);
         if stale {
             *loaded = None;
