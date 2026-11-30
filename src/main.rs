@@ -1878,7 +1878,13 @@ impl App {
             .and_then(|text| dictation::settings::set_llm(&text, &preset.endpoint(model)))
             // Never leave a file the app cannot read back.
             .and_then(|text| toml::from_str::<Config>(&text).map(|_| text).map_err(anyhow::Error::from))
-            .and_then(|text| std::fs::write(&path, text).map_err(anyhow::Error::from));
+            // Whole or not at all: written beside the file and moved over
+            // it, so a write cut short cannot leave half a config.
+            .and_then(|text| {
+                let beside = path.with_extension("toml.tmp");
+                std::fs::write(&beside, text)?;
+                std::fs::rename(&beside, &path).map_err(anyhow::Error::from)
+            });
         match written {
             Ok(()) => {
                 println!("[stt-md] dictation model set to {model} ({})", preset.word());

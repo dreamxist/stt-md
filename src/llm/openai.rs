@@ -175,6 +175,12 @@ pub fn parse_response(body: &str) -> Result<String> {
 
 /// The model's text, with any thinking taken out, and whether it reasoned.
 pub fn parse_answer(body: &str) -> Result<Answer> {
+    parse_answer_as(body, false)
+}
+
+/// With `json` the text is left as it came: a JSON document may well quote
+/// a tag, and whoever reads it takes the object out of what surrounds it.
+fn parse_answer_as(body: &str, json: bool) -> Result<Answer> {
     let response: Response = serde_json::from_str(body).context("the provider's answer is not chat-completions JSON")?;
     if let Some(error) = &response.error {
         anyhow::bail!("the provider answered with an error: {}", error_message(error));
@@ -196,7 +202,7 @@ pub fn parse_answer(body: &str) -> Result<Answer> {
             .collect(),
         None => String::new(),
     };
-    let text = strip_thinking(&whole);
+    let text = if json { whole.trim().to_string() } else { strip_thinking(&whole) };
     let tagged = text.len() != whole.trim().len();
     let reasoned = billed || sent || tagged;
     anyhow::ensure!(
@@ -302,7 +308,7 @@ pub fn chat_with(
         (status, body) = send(false, thinking)?;
     }
     anyhow::ensure!(status.is_success(), "{}", failure(status, &body));
-    let answer = parse_answer(&body)?;
+    let answer = parse_answer_as(&body, json)?;
     if answer.reasoned && thinking != Thinking::Default {
         remember_reasoned(model);
     }
@@ -416,6 +422,14 @@ mod tests {
         assert_eq!(parse_answer(parts).unwrap().text, "Hola.");
         let tagged = r#"{"choices":[{"message":{"content":"<think>Veamos.</think>Hola."}}]}"#;
         assert_eq!(parse_answer(tagged).unwrap(), Answer { text: "Hola.".into(), reasoned: true });
+    }
+
+    #[test]
+    fn a_json_answer_that_quotes_a_tag_is_left_whole() {
+        let body = r#"{"choices":[{"message":{"content":"{\"resumen\":\"Se habló de la etiqueta <think> del modelo.\"}"}}]}"#;
+        let answer = parse_answer_as(body, true).unwrap();
+        assert_eq!(answer.text, r#"{"resumen":"Se habló de la etiqueta <think> del modelo."}"#);
+        assert!(!answer.reasoned);
     }
 
     #[test]
