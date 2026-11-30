@@ -103,6 +103,19 @@ pub struct Answer {
     /// The provider billed reasoning tokens, or sent reasoning along with
     /// the answer: this model thinks first, which a dictation waits for.
     pub reasoned: bool,
+    /// What the request said about thinking: "off", "hidden", a Gemini
+    /// level, or "default" when nothing was asked.
+    pub thinking: &'static str,
+}
+
+impl Thinking {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Off => "off",
+            Self::Hidden => "hidden",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -209,7 +222,7 @@ fn parse_answer_as(body: &str, json: bool) -> Result<Answer> {
         !text.is_empty(),
         if reasoned { "the provider returned only reasoning, no answer" } else { "the provider returned no text" }
     );
-    Ok(Answer { text, reasoned })
+    Ok(Answer { text, reasoned, thinking: Thinking::Default.word() })
 }
 
 /// What a failed request says, short enough for a log line and a dialog.
@@ -308,7 +321,7 @@ pub fn chat_with(
         (status, body) = send(false, thinking)?;
     }
     anyhow::ensure!(status.is_success(), "{}", failure(status, &body));
-    let answer = parse_answer_as(&body, json)?;
+    let answer = Answer { thinking: thinking.word(), ..parse_answer_as(&body, json)? };
     if answer.reasoned && thinking != Thinking::Default {
         remember_reasoned(model);
     }
@@ -415,13 +428,13 @@ mod tests {
         let body = r#"{"choices":[{"message":{"role":"assistant","content":"Hola, mundo.",
             "reasoning":"El usuario dictó un saludo.","reasoning_details":[{"type":"reasoning.text","text":"…"}]}}],
             "usage":{"completion_tokens":40,"completion_tokens_details":{"reasoning_tokens":31}}}"#;
-        assert_eq!(parse_answer(body).unwrap(), Answer { text: "Hola, mundo.".into(), reasoned: true });
+        assert_eq!(parse_answer(body).unwrap(), Answer { text: "Hola, mundo.".into(), reasoned: true, thinking: "default" });
         let other = r#"{"choices":[{"message":{"content":"Hola.","reasoning_content":"Veamos."}}]}"#;
-        assert_eq!(parse_answer(other).unwrap(), Answer { text: "Hola.".into(), reasoned: true });
+        assert_eq!(parse_answer(other).unwrap(), Answer { text: "Hola.".into(), reasoned: true, thinking: "default" });
         let parts = r#"{"choices":[{"message":{"content":[{"type":"thinking","text":"Veamos."},{"type":"text","text":"Hola."}]}}]}"#;
         assert_eq!(parse_answer(parts).unwrap().text, "Hola.");
         let tagged = r#"{"choices":[{"message":{"content":"<think>Veamos.</think>Hola."}}]}"#;
-        assert_eq!(parse_answer(tagged).unwrap(), Answer { text: "Hola.".into(), reasoned: true });
+        assert_eq!(parse_answer(tagged).unwrap(), Answer { text: "Hola.".into(), reasoned: true, thinking: "default" });
     }
 
     #[test]
@@ -436,7 +449,7 @@ mod tests {
     fn an_answer_with_no_reasoning_says_so() {
         let body = r#"{"choices":[{"message":{"content":"Hola.","reasoning":null}}],
             "usage":{"completion_tokens_details":{"reasoning_tokens":0}}}"#;
-        assert_eq!(parse_answer(body).unwrap(), Answer { text: "Hola.".into(), reasoned: false });
+        assert_eq!(parse_answer(body).unwrap(), Answer { text: "Hola.".into(), reasoned: false, thinking: "default" });
     }
 
     #[test]

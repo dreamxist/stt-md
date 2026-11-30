@@ -111,15 +111,34 @@ fn key_of(backend: &Backend) -> anyhow::Result<Option<String>> {
 }
 
 /// Asks one model for the cleanup of a dictation: plain text, with no
-/// reasoning where the provider can be told so, and with whatever thinking
-/// still came back taken out of the answer.
-pub fn generate_quick(backend: &Backend, prompt: &str, timeout: Duration) -> anyhow::Result<openai::Answer> {
+/// reasoning where the provider can be told so (the least of it where it
+/// cannot be switched off), a ceiling on the output where the provider
+/// has one, and whatever thinking still came back taken out of the answer.
+pub fn generate_quick(
+    backend: &Backend,
+    prompt: &str,
+    max_output_tokens: u32,
+    timeout: Duration,
+) -> anyhow::Result<openai::Answer> {
     let text = match backend {
         Backend::OpenAi { base_url, model, .. } => {
             let key = key_of(backend)?;
             return openai::chat_with(base_url, key.as_deref(), model, prompt, false, openai::Thinking::Off, timeout);
         }
-        Backend::Gemini { model } => gemini::generate(prompt, model, false, timeout)?,
+        Backend::Gemini { model } => {
+            let (reply, level) = gemini::generate_quick(prompt, model, max_output_tokens, timeout)?;
+            println!(
+                "[stt-md] gemini dictation: llm={model} thinking={} tokens_in={} tokens_out={} tokens_thinking={} cap={max_output_tokens}",
+                level.word(),
+                reply.prompt_tokens,
+                reply.output_tokens,
+                reply.thought_tokens,
+            );
+            if reply.thought_tokens > 0 {
+                openai::remember_reasoned(model);
+            }
+            return Ok(openai::Answer { text: reply.text, reasoned: reply.thought_tokens > 0, thinking: level.word() });
+        }
         Backend::Ollama { url, model } => ollama::generate(prompt, model, url, false, timeout)?,
     };
     // Local models are the ones that think inside the answer.
@@ -129,7 +148,7 @@ pub fn generate_quick(backend: &Backend, prompt: &str, timeout: Duration) -> any
     if reasoned {
         openai::remember_reasoned(backend.model());
     }
-    Ok(openai::Answer { reasoned, text: clean })
+    Ok(openai::Answer { reasoned, text: clean, thinking: "default" })
 }
 
 impl MeetingSummary {

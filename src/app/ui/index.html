@@ -627,7 +627,7 @@ function drawDictationModel(m) {
   $('llm-prueba').hidden = !t || t.running;
   if (t && !t.running) {
     $('llm-prueba-texto').textContent = t.error ? 'No respondió: ' + t.error : t.text;
-    $('llm-prueba-datos').textContent = [t.model, t.took, t.reasoned ? 'razonó antes de responder' : ''].filter(Boolean).join(' · ');
+    $('llm-prueba-datos').textContent = [t.model, t.took, t.thinking ? 'razonamiento: ' + t.thinking : '', t.reasoned ? 'razonó antes de responder' : ''].filter(Boolean).join(' · ');
   }
 
   $('llm-stats-grupo').hidden = m.stats.length === 0;

@@ -306,6 +306,8 @@ pub struct PageTest {
     pub text: String,
     pub error: String,
     pub reasoned: bool,
+    /// What the model was told about thinking: "off", "minimal", "low"…
+    pub thinking: &'static str,
 }
 
 /// "1,2 s": a time short enough that tenths matter, as it is written here.

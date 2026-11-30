@@ -324,18 +324,27 @@ fn test_dictation_model(cfg: &Config, backend: &Backend, instructions: Option<&s
     let context = prompt::AppContext { app: "Notas".to_string(), ..prompt::AppContext::default() };
     let request = prompt::polish_prompt(instructions, TEST_DICTATION, &context, &cfg.dictation.vocabulary);
     let asked = Instant::now();
-    let answer = polish::polish_with(std::slice::from_ref(backend), cfg, &request);
+    let answer = polish::polish_with(std::slice::from_ref(backend), cfg, &request, TEST_DICTATION);
     let took = seconds_es(asked.elapsed().as_millis() as u64);
     let model = backend.model().to_string();
-    println!("[stt-md] dictation model test: llm={model} polish={took} ok={}", answer.is_ok());
+    let thinking = answer.as_ref().map_or("none", |polished| polished.thinking);
+    println!("[stt-md] dictation model test: llm={model} polish={took} thinking={thinking} ok={}", answer.is_ok());
     match answer {
         Ok(polished) => match prompt::clean_reply(&polished.text, TEST_DICTATION) {
-            Some(text) => PageTest { model, took, text, reasoned: polished.reasoned, ..PageTest::default() },
+            Some(text) => PageTest {
+                model,
+                took,
+                text,
+                reasoned: polished.reasoned,
+                thinking: polished.thinking,
+                ..PageTest::default()
+            },
             None => PageTest {
                 model,
                 took,
                 error: "El modelo respondió otra cosa en vez de limpiar el texto; en un dictado se pegaría la transcripción.".to_string(),
                 reasoned: polished.reasoned,
+                thinking: polished.thinking,
                 ..PageTest::default()
             },
         },

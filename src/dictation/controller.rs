@@ -256,6 +256,7 @@ fn finish(
     let mut polish_took = Duration::ZERO;
     let mut llm_note = String::from("none");
     let mut reasoned = false;
+    let mut thinking = "none";
     let mut text = raw.clone();
     if mode.llm {
         emit(Event::Stage(Stage::Polishing));
@@ -267,11 +268,12 @@ fn finish(
         };
         let request = prompt::polish_prompt(mode.prompt.as_deref(), &raw, &context, &cfg.dictation.vocabulary);
         let asked = Instant::now();
-        let reply = polish::polish(&cfg, &request);
+        let reply = polish::polish(&cfg, &request, &raw);
         polish_took = asked.elapsed();
         match reply {
             Ok(polished) => match {
                 reasoned = polished.reasoned;
+                thinking = polished.thinking;
                 prompt::clean_reply(&polished.text, &raw)
             } {
                 Some(clean) => {
@@ -311,7 +313,7 @@ fn finish(
     // coming up to ⌘V.
     println!(
         "[stt-md] dictation timing: record={} transcribe={} polish={} paste={} total={} tail_audio={:.1}s \
-         tail_decode={} early_pieces={} model_load={} whisper={} llm={} reasoned={} mode={} result={} app={}",
+         tail_decode={} early_pieces={} model_load={} whisper={} llm={} thinking={} reasoned={} mode={} result={} app={}",
         secs(spoken),
         secs(raw_after),
         secs(polish_took),
@@ -323,6 +325,7 @@ fn finish(
         secs(load),
         cfg.dictation_whisper_model_path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         llm_note,
+        thinking,
         reasoned,
         mode_name,
         match inserted {

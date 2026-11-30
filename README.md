@@ -102,7 +102,7 @@ Cada dictado queda en el historial (`dictation/history.jsonl` en la carpeta de d
 Cada dictado deja en `stt-md.log` una línea `clave=valor` con sus tiempos (`grep "dictation timing" stt-md.log`):
 
 ```
-[stt-md] dictation timing: record=31.20s transcribe=1.84s polish=1.21s paste=0.03s total=3.10s tail_audio=9.3s tail_decode=1.80s early_pieces=1 model_load=0.00s whisper=ggml-large-v3-turbo-q5_0.bin llm=gemini-3.8-flash reasoned=false mode=super result=pasted app=Slack
+[stt-md] dictation timing: record=31.20s transcribe=1.84s polish=1.21s paste=0.03s total=3.10s tail_audio=9.3s tail_decode=1.80s early_pieces=1 model_load=0.00s whisper=ggml-large-v3-turbo-q5_0.bin llm=gemini-3.8-flash thinking=low reasoned=true mode=super result=pasted app=Slack
 ```
 
 - `record`: cuánto estuvo abierto el micrófono.
@@ -209,7 +209,8 @@ model = "gemini-3.8-flash"
 - **Desde la ventana:** en «Dictado → Modelo que pule» se elige Gemini Flash u OpenRouter, se escribe el modelo (o se elige de la lista) y «Usar» lo escribe en `[dictation.llm]` de `config.toml`, sin tocar el resto del archivo ni sus comentarios. Ahí mismo se pega o se quita la API key de ese proveedor (va al Llavero) y «Probar» pule un dictado de muestra y muestra la respuesta y cuánto tardó.
 - **La lista de OpenRouter** no está escrita en el programa: se lee de su lista pública de modelos al abrir la ventana, y se ofrecen los más nuevos de DeepSeek, Qwen, Kimi (Moonshot) y GLM (Z.ai) que pueden responder sin razonar. Si no se puede leer, queda el campo de texto. Cualquier otro modelo de OpenRouter se puede escribir a mano.
 - **Modelos que razonan:** para dictar, a OpenRouter se le pide responder sin razonamiento (`reasoning: {effort: "none", exclude: true}`); si el modelo no lo permite, se le pide al menos dejarlo fuera de la respuesta, y la ventana avisa que ese modelo es lento para dictar. A otros proveedores no se les envía ese parámetro. Venga de donde venga, el razonamiento nunca se pega: se descartan los campos de razonamiento y los bloques `<think>…</think>` de la respuesta, y una respuesta que solo trae razonamiento cuenta como fallo (se pega la transcripción).
-- **Comparar modelos:** cada dictado del historial dice qué modelo lo pulió y cuánto tardó, y «Tiempo de pulido · últimos 7 días» muestra por modelo la mediana y cuántos dictados pulió. En el log, la línea `dictation timing` trae `llm=`, `polish=` y `reasoned=`.
+- **Gemini** no deja apagar el razonamiento en los modelos de la serie 3, así que para dictar se le pide el nivel más bajo que el modelo acepte: `MINIMAL`, y si lo rechaza, `LOW` (es el caso de `gemini-3.8-flash`, según su documentación). Además se limita la salida, razonamiento incluido, a 768 tokens más 2 por carácter dictado; una respuesta cortada por ese límite cuenta como fallo. Los resúmenes de reuniones van como siempre, sin ninguno de los dos ajustes. El nivel usado queda en el log como `thinking=`, y `grep "gemini dictation" stt-md.log` muestra los tokens de entrada, salida y razonamiento de cada pulido.
+- **Comparar modelos:** cada dictado del historial dice qué modelo lo pulió y cuánto tardó, y «Tiempo de pulido · últimos 7 días» muestra por modelo la mediana y cuántos dictados pulió. En el log, la línea `dictation timing` trae `llm=`, `polish=`, `thinking=` y `reasoned=`.
 
 ### Traer el vocabulario de Superwhisper
 
