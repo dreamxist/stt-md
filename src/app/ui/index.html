@@ -537,7 +537,7 @@ function drawDictationSettings(d) {
   $('dic-vocab').title = d.vocabulary.join(', ');
   $('dic-modelo').textContent = d.model;
   $('dic-audio').textContent = d.model_missing
-    ? 'Es el de las reuniones: falta descargar ' + d.model_missing + ' (make dictation-model)'
+    ? 'Es el de las reuniones: falta descargar ' + d.model_missing + ' (make dictation-model DICTATION_MODEL=' + d.model_missing + ')'
     : d.keep_audio_days
     ? 'El audio de cada dictado se guarda ' + d.keep_audio_days + ' días'
     : 'No se guarda el audio de los dictados';

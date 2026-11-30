@@ -12,6 +12,15 @@ SIGN_IDENTITY ?= $(shell security find-identity -v -p codesigning 2>/dev/null | 
 
 .PHONY: dev build install run clean check test dictation-model $(TARGET_DIR)/$(BIN_NAME)
 
+dev:
+	cargo run
+
+check:
+	cargo check
+
+test:
+	cargo test
+
 # The whisper model dictation prefers (see `dictation.whisper_model_filename`).
 # Not part of `install`: it is a 570 MB download and dictation works without
 # it, on the meeting model.
@@ -23,15 +32,6 @@ dictation-model:
 	curl -L --fail -o "$(MODELS_DIR)/$(DICTATION_MODEL).part" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$(DICTATION_MODEL)
 	@mv "$(MODELS_DIR)/$(DICTATION_MODEL).part" "$(MODELS_DIR)/$(DICTATION_MODEL)"
 	@echo "Listo: $(DICTATION_MODEL). stt-md lo usa desde el próximo dictado."
-
-dev:
-	cargo run
-
-check:
-	cargo check
-
-test:
-	cargo test
 
 build: $(APP_BUNDLE)
 
