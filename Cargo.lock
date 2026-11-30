@@ -3550,6 +3550,7 @@ dependencies = [
  "serde_json",
  "tao",
  "toml",
+ "toml_edit 0.20.2",
  "tray-icon",
  "walkdir",
  "whisper-rs",

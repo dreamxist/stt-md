@@ -2,6 +2,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+use crate::dictation::settings::DictationConfig;
+use crate::llm::provider::{Backend, LlmConfig};
 use crate::paths;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +106,18 @@ pub struct Config {
     /// pill with the timer, the input level and a stop button.
     #[serde(default)]
     pub recording_pill: bool,
+
+    /// The model that summarizes meetings and cleans dictations, at any
+    /// provider, with one optional fallback. When absent, `summary_model`,
+    /// `ollama_model` and `ollama_url` decide, as before. API keys are never
+    /// here: they live in the Keychain, one per provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm: Option<LlmConfig>,
+
+    /// System-wide dictation. A table, like `llm`, so both stay the last
+    /// fields: TOML wants tables after every plain value.
+    #[serde(default)]
+    pub dictation: DictationConfig,
 }
 
 fn default_true() -> bool {
@@ -165,26 +179,89 @@ impl Default for Config {
             auto_stop_silence_min: default_auto_stop_silence_min(),
             keep_recordings_days: None,
             recording_pill: false,
+            llm: None,
+            dictation: DictationConfig::default(),
         }
     }
 }
 
 impl Config {
-    /// Models to try for the summary, preferred first. A saved Gemini key
-    /// turns Gemini on even when the config doesn't name a model, so setting
-    /// the key from the menu is all it takes.
-    pub fn summary_models(&self) -> Vec<String> {
-        self.summary_models_given(crate::api_key::gemini_key().is_some())
+    /// Models to try for the summary, preferred first.
+    ///
+    /// With an `[llm]` table it is that model and its fallback, nothing
+    /// else. Without one it is what it always was: Gemini when the config
+    /// names a model or a key is saved, then the local Ollama model.
+    pub fn summary_chain(&self) -> Vec<Backend> {
+        self.summary_chain_given(crate::api_key::gemini_key().is_some())
     }
 
-    fn summary_models_given(&self, has_gemini_key: bool) -> Vec<String> {
+    fn summary_chain_given(&self, has_gemini_key: bool) -> Vec<Backend> {
+        if let Some(llm) = &self.llm {
+            return llm.chain();
+        }
         let cloud = self.summary_model.clone().or_else(|| {
             has_gemini_key.then(|| crate::llm::gemini::DEFAULT_MODEL.to_string())
         });
         cloud
             .into_iter()
             .chain(std::iter::once(self.ollama_model.clone()))
+            .map(|model| self.legacy_backend(model))
             .collect()
+    }
+
+    /// Before `[llm]`, the model's name said where it ran.
+    fn legacy_backend(&self, model: String) -> Backend {
+        if model.starts_with("gemini-") {
+            Backend::Gemini { model }
+        } else {
+            Backend::Ollama { url: self.ollama_url.clone(), model }
+        }
+    }
+
+    /// Models to try for the dictation cleanup: the summary's, with
+    /// `dictation.llm_model` in place of the first one's model when set.
+    pub fn dictation_chain(&self) -> Vec<Backend> {
+        self.dictation_chain_given(crate::api_key::gemini_key().is_some())
+    }
+
+    fn dictation_chain_given(&self, has_gemini_key: bool) -> Vec<Backend> {
+        let mut chain = self.summary_chain_given(has_gemini_key);
+        if let Some(model) = self.dictation.llm_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            match (&self.llm, chain.first()) {
+                (Some(_), Some(first)) => chain[0] = first.with_model(model),
+                _ => {
+                    let own = self.legacy_backend(model.to_string());
+                    chain.retain(|b| *b != own);
+                    chain.insert(0, own);
+                }
+            }
+        }
+        // Without `[llm]`, a Gemini model with no key can only fail, a
+        // timeout at a time, before the local model gets its turn.
+        if self.llm.is_none() && !has_gemini_key {
+            chain.retain(|b| !matches!(b, Backend::Gemini { .. }));
+        }
+        chain
+    }
+
+    /// The whisper model for dictation: its own when the file is there, the
+    /// meeting model otherwise, so dictation works before anything else is
+    /// downloaded.
+    pub fn dictation_whisper_model_path(&self) -> PathBuf {
+        let own = paths::models_dir().join(&self.dictation.whisper_model_filename);
+        match own.is_file() {
+            true => own,
+            false => self.whisper_model_path(),
+        }
+    }
+
+    /// The dictation model that is configured but not on disk yet, which is
+    /// why the meeting model is standing in for it. `None` when dictation is
+    /// using its own.
+    pub fn missing_dictation_model(&self) -> Option<String> {
+        let name = &self.dictation.whisper_model_filename;
+        let own = paths::models_dir().join(name);
+        (!own.is_file() && *name != self.whisper_model_filename).then(|| name.clone())
     }
 
     /// Checks what a recording will need before one is made: the whisper
@@ -263,24 +340,87 @@ impl Config {
 mod tests {
     use super::*;
 
+    fn models(chain: &[Backend]) -> Vec<&str> {
+        chain.iter().map(Backend::model).collect()
+    }
+
     #[test]
     fn summary_models_put_the_cloud_model_before_the_local_one() {
         let mut cfg = Config::default();
-        assert_eq!(cfg.summary_models_given(false), vec!["qwen2.5:7b"]);
-        cfg.summary_model = Some("gemini-3.8-flash".into());
         assert_eq!(
-            cfg.summary_models_given(false),
-            vec!["gemini-3.8-flash", "qwen2.5:7b"]
+            cfg.summary_chain_given(false),
+            vec![Backend::Ollama { url: "http://localhost:11434".into(), model: "qwen2.5:7b".into() }]
         );
+        cfg.summary_model = Some("gemini-3.8-flash".into());
+        assert_eq!(models(&cfg.summary_chain_given(false)), vec!["gemini-3.8-flash", "qwen2.5:7b"]);
+        assert_eq!(cfg.summary_chain_given(false)[0], Backend::Gemini { model: "gemini-3.8-flash".into() });
     }
 
     #[test]
     fn a_saved_gemini_key_is_enough_to_summarize_with_gemini() {
         let cfg = Config::default();
         assert_eq!(
-            cfg.summary_models_given(true),
+            models(&cfg.summary_chain_given(true)),
             vec![crate::llm::gemini::DEFAULT_MODEL, "qwen2.5:7b"]
         );
+    }
+
+    #[test]
+    fn the_llm_table_replaces_the_old_keys_for_summaries_and_dictation() {
+        let cfg: Config = toml::from_str(
+            r#"
+summary_model = "gemini-3.8-flash"
+ollama_model = "qwen2.5:7b"
+ollama_url = "http://localhost:11434"
+whisper_language = "es"
+whisper_model_filename = "ggml-large-v3-turbo.bin"
+
+[llm]
+provider = "openai_compatible"
+base_url = "https://openrouter.ai/api/v1"
+model = "proveedor/modelo"
+
+[llm.fallback]
+provider = "openai_compatible"
+base_url = "http://localhost:11434/v1"
+model = "qwen2.5:7b"
+
+[dictation]
+llm_model = "proveedor/modelo-rapido"
+"#,
+        )
+        .unwrap();
+        let summary = cfg.summary_chain_given(true);
+        assert_eq!(models(&summary), vec!["proveedor/modelo", "qwen2.5:7b"]);
+        assert_eq!(summary[0].key_name(), Some("openrouter.ai"));
+        assert_eq!(summary[1].key_name(), None);
+        // Dictation: the same provider with its own model, same fallback.
+        let dictation = cfg.dictation_chain_given(false);
+        assert_eq!(models(&dictation), vec!["proveedor/modelo-rapido", "qwen2.5:7b"]);
+        assert_eq!(dictation[0].key_name(), Some("openrouter.ai"));
+        // And the table survives being written back.
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.llm, cfg.llm);
+    }
+
+    #[test]
+    fn the_dictation_cleanup_tries_its_own_model_first_and_skips_gemini_without_a_key() {
+        let mut cfg = Config::default();
+        assert_eq!(models(&cfg.dictation_chain_given(false)), vec!["qwen2.5:7b"]);
+        assert_eq!(
+            models(&cfg.dictation_chain_given(true)),
+            vec![crate::llm::gemini::DEFAULT_MODEL, "qwen2.5:7b"]
+        );
+        cfg.dictation.llm_model = Some("gemini-rapido".into());
+        cfg.summary_model = Some("gemini-3.8-flash".into());
+        assert_eq!(
+            models(&cfg.dictation_chain_given(true)),
+            vec!["gemini-rapido", "gemini-3.8-flash", "qwen2.5:7b"]
+        );
+        assert_eq!(models(&cfg.dictation_chain_given(false)), vec!["qwen2.5:7b"]);
+        // Named twice, tried once.
+        cfg.dictation.llm_model = Some("qwen2.5:7b".into());
+        assert_eq!(models(&cfg.dictation_chain_given(false)), vec!["qwen2.5:7b"]);
     }
 
     #[test]
@@ -298,6 +438,7 @@ whisper_model_filename = "ggml-large-v3-turbo.bin"
         assert_eq!(cfg.auto_stop_silence_min, 15);
         assert_eq!(cfg.keep_recordings_days, None);
         assert!(!cfg.recording_pill);
+        assert_eq!(cfg.dictation, DictationConfig::default());
     }
 
     #[test]
@@ -340,5 +481,6 @@ whisper_model_filename = "ggml-large-v3-turbo.bin"
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.output_mode, cfg.output_mode);
         assert_eq!(back.whisper_language, cfg.whisper_language);
+        assert_eq!(back.dictation, cfg.dictation);
     }
 }

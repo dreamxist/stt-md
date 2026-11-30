@@ -5,6 +5,7 @@ pub mod audio_utils;
 pub mod calendar_reminder;
 pub mod config;
 pub mod control;
+pub mod dictation;
 pub mod history;
 pub mod jobs;
 pub mod library;

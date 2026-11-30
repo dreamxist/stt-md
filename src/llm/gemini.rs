@@ -26,7 +26,8 @@ struct Part<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GenerationConfig {
-    response_mime_type: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_mime_type: Option<&'static str>,
     temperature: f32,
 }
 
@@ -66,18 +67,18 @@ struct CandidatePart {
     text: String,
 }
 
-/// Same contract as `ollama::generate_json`: the prompt in, the model's JSON
-/// text out.
-pub fn generate_json(prompt: &str, model: &str) -> Result<String> {
+/// The prompt in, the model's text out; with `json`, a JSON document.
+pub fn generate(prompt: &str, model: &str, json: bool, timeout: Duration) -> Result<String> {
+    let mime = json.then_some("application/json");
     let key = crate::api_key::gemini_key()
         .context("no Gemini key: add one from the stt-md menu or set GEMINI_API_KEY")?;
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(300))
+        .timeout(timeout)
         .build()?;
     let body = Request {
         contents: [Content { parts: [Part { text: prompt }] }],
         generation_config: GenerationConfig {
-            response_mime_type: "application/json",
+            response_mime_type: mime,
             temperature: 0.2,
         },
     };
