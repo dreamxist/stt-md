@@ -45,8 +45,7 @@ impl Provider {
         match self {
             Self::Ollama { .. } => true,
             Self::OpenAiCompatible { base_url, .. } => {
-                let h = host(base_url);
-                h.starts_with("localhost") || h.starts_with("127.0.0.1") || h.starts_with("[::1]")
+                is_loopback(&host(base_url))
             }
             Self::Gemini { .. } => false,
         }
@@ -99,8 +98,10 @@ impl LlmTarget {
                     .base_url
                     .as_deref()
                     .map(|u| u.trim().trim_end_matches('/'))
-                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                    .ok_or("[llm] openai_compatible necesita base_url (https://…)")?;
+                    // Plain http would send the key and the transcript in the
+                    // clear; only a model on this Mac may skip TLS.
+                    .filter(|u| u.starts_with("https://") || (u.starts_with("http://") && is_loopback(&host(u))))
+                    .ok_or("[llm] openai_compatible necesita base_url https:// (http:// solo para localhost)")?;
                 let model = model.ok_or("[llm] openai_compatible necesita model")?;
                 Ok(Provider::OpenAiCompatible { base_url: base_url.to_string(), model: model.to_string() })
             }
@@ -172,6 +173,14 @@ pub fn account_for(base_url: &str) -> String {
     format!("llm:{}", host(base_url))
 }
 
+fn is_loopback(host: &str) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    matches!(name, "localhost" | "127.0.0.1" | "::1")
+}
+
 fn host(base_url: &str) -> String {
     let rest = base_url.split_once("://").map_or(base_url, |(_, r)| r);
     let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
@@ -203,6 +212,20 @@ mod tests {
     use super::*;
 
     const OLLAMA: &str = "http://localhost:11434";
+
+    #[test]
+    fn plain_http_is_only_accepted_for_this_machine() {
+        let target = |url: &str| LlmTarget {
+            provider: Some(PROVIDER_OPENAI_COMPATIBLE.into()),
+            base_url: Some(url.into()),
+            model: Some("m".into()),
+        };
+        assert!(target("http://localhost:11434/v1").resolve().is_ok());
+        assert!(target("http://[::1]:11434/v1").resolve().is_ok());
+        assert!(target("https://api.example.test/v1").resolve().is_ok());
+        assert!(target("http://api.example.test/v1").resolve().is_err());
+        assert!(target("http://localhost.example.test/v1").resolve().is_err());
+    }
 
     fn local() -> Provider {
         Provider::Ollama { url: OLLAMA.into(), model: "qwen2.5:7b".into() }
