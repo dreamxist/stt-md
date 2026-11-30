@@ -18,6 +18,8 @@ use tao::window::{Theme, Window, WindowBuilder, WindowId};
 use wry::http::Request;
 use wry::{WebView, WebViewBuilder};
 
+use stt_md::dictation::history::Entry as Dictation;
+use stt_md::dictation::macos::Permission;
 use stt_md::history::HistoryEntry;
 use stt_md::jobs::Job;
 use stt_md::library::{self, Recording};
@@ -43,6 +45,9 @@ const PILL_SIZE: (f64, f64) = (232.0, 44.0);
 const PILL_MARGIN: f64 = 96.0;
 const SUMMARY_CHARS: usize = 1500;
 const SNIPPET_CHARS: usize = 160;
+/// How many dictations the page is given: a year of them at the usual pace
+/// would be megabytes of JSON for a list nobody scrolls that far.
+const DICTATION_ROWS: usize = 2_000;
 /// How long starting the capture may take before the meeting is timestamped.
 const RECORDING_LEAD_SECS: i64 = 5;
 // What the pages call `--fondo`, light and dark. The native windows are
@@ -80,6 +85,14 @@ pub enum UiCommand {
     Show,
     /// A press on the part of the page that stands in for the title bar.
     Drag,
+    /// Leave a row of the dictation history on the pasteboard.
+    DictationCopy(usize),
+    /// Paste a row of the dictation history into the app it was dictated in.
+    DictationPaste(usize),
+    /// Use this mode for the dictations that follow.
+    DictationMode(String),
+    /// Open the pane of System Settings that grants a permission.
+    Permission(Permission),
 }
 
 impl UiCommand {
@@ -109,6 +122,12 @@ impl UiCommand {
             ("quit", None) => Self::Quit,
             ("show", None) => Self::Show,
             ("drag", None) => Self::Drag,
+            ("dictation_copy", Some(_)) => Self::DictationCopy(index()?),
+            ("dictation_paste", Some(_)) => Self::DictationPaste(index()?),
+            ("dictation_mode", Some(name)) if !name.is_empty() && name.len() <= 64 => {
+                Self::DictationMode(name.to_string())
+            }
+            ("permission", Some(which)) => Self::Permission(Permission::parse(which)?),
             _ => return None,
         })
     }
@@ -128,6 +147,10 @@ impl UiCommand {
             Self::Recording(i) => Action::Reveal(recordings.get(i)?.file.clone()),
             Self::RecordingNote(i) => Action::OpenNote(recordings.get(i)?.note.clone()?),
             Self::Ready | Self::Close | Self::Drag => return None,
+            // About dictation, which the menu knows nothing of.
+            Self::DictationCopy(_) | Self::DictationPaste(_) | Self::DictationMode(_) | Self::Permission(_) => {
+                return None;
+            }
             Self::Show => Action::ShowWindow,
             Self::NoteFolder(i) => Action::Reveal(recent.get(i)?.note_path.clone()),
             Self::NoteRecording(i) => {
@@ -174,6 +197,73 @@ pub struct PageState {
     pub pill: bool,
     pub keep_days: Option<u32>,
     pub notes_dir: String,
+    pub dictation: PageDictation,
+    pub permissions: PagePermissions,
+}
+
+/// What the «Dictado» section says about how dictation is set up.
+#[derive(Debug, Clone, Serialize)]
+pub struct PageDictation {
+    pub enabled: bool,
+    /// The key as the page names it ("⌘ derecho"); `None` when the shortcut
+    /// is off.
+    pub key: Option<&'static str>,
+    pub mode: String,
+    pub modes: Vec<String>,
+    pub vocabulary: Vec<String>,
+    /// How many replacements the config has.
+    pub replacements: usize,
+    /// File name of the whisper model dictation is using.
+    pub model: String,
+    pub keep_audio_days: u32,
+}
+
+/// "ok", "falta" or "sin_pedir" for each permission.
+#[derive(Debug, Clone, Serialize)]
+pub struct PagePermissions {
+    pub mic: &'static str,
+    pub accessibility: &'static str,
+    pub input: &'static str,
+}
+
+/// A row of the dictation history, as the page draws it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PageDictationRow {
+    pub id: String,
+    pub when: String,
+    pub text: String,
+    /// What whisper heard, only when the cleanup changed it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub raw: String,
+    pub mode: String,
+    pub app: String,
+    pub duration: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub pasted: bool,
+}
+
+impl From<&Dictation> for PageDictationRow {
+    fn from(entry: &Dictation) -> Self {
+        Self {
+            id: entry.id.clone(),
+            when: when_es(entry.at, Local::now().year()),
+            text: entry.text.clone(),
+            raw: if entry.raw.trim() == entry.text.trim() { String::new() } else { entry.raw.clone() },
+            mode: entry.mode.clone(),
+            app: entry.app.clone(),
+            duration: duration_es(entry.duration_ms.div_ceil(1000)),
+            model: entry.model.clone(),
+            pasted: entry.pasted,
+        }
+    }
+}
+
+/// The dictation history for the page: the newest rows, as JSON. The rows
+/// are in the order of `entries`, so a click's position finds its entry.
+pub fn dictations_json(entries: &[Dictation]) -> String {
+    let rows: Vec<PageDictationRow> = entries.iter().take(DICTATION_ROWS).map(PageDictationRow::from).collect();
+    serde_json::to_string(&rows).unwrap_or_else(|_| "null".to_string())
 }
 
 impl PageState {
@@ -670,6 +760,14 @@ impl AppWindow {
     pub fn level(&self, level: f32) {
         push_level(&self.webview, level);
     }
+
+    /// The dictation history, from [`dictations_json`].
+    pub fn dictations(&self, json: &str) {
+        let script = format!("(l => l && window.sttDictations && window.sttDictations(l))({json});");
+        if let Err(e) = self.webview.evaluate_script(&script) {
+            eprintln!("[stt-md] could not update the dictation history: {e}");
+        }
+    }
 }
 
 fn push_state(webview: &WebView, state: &PageState) {
@@ -846,7 +944,100 @@ mod tests {
             pill: false,
             keep_days: None,
             notes_dir: "/notas".to_string(),
+            dictation: PageDictation {
+                enabled: true,
+                key: Some("⌘ derecho"),
+                mode: "super".to_string(),
+                modes: vec!["super".to_string(), "voz".to_string()],
+                vocabulary: vec!["Zorzal".to_string()],
+                replacements: 2,
+                model: "modelo.bin".to_string(),
+                keep_audio_days: 7,
+            },
+            permissions: PagePermissions { mic: "ok", accessibility: "falta", input: "sin_pedir" },
         }
+    }
+
+    fn dictation(minute: u32, text: &str, raw: &str) -> Dictation {
+        let at = Local.with_ymd_and_hms(2026, 11, 10, 17, minute, 0).unwrap();
+        Dictation {
+            id: stt_md::dictation::history::new_id(at),
+            at,
+            text: text.to_string(),
+            raw: raw.to_string(),
+            mode: "super".to_string(),
+            app: "Notas".to_string(),
+            bundle_id: None,
+            duration_ms: 31_200,
+            audio: None,
+            model: Some("modelo-de-prueba".to_string()),
+            pasted: true,
+        }
+    }
+
+    #[test]
+    fn the_dictation_history_has_the_shape_the_page_reads() {
+        let entries = [dictation(9, "Hola, ¿cómo estás?", "eh hola cómo estás"), dictation(5, "Listo.", " Listo. ")];
+        let json: serde_json::Value = serde_json::from_str(&dictations_json(&entries)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!([
+                {
+                    "id": "2026-11-10-170900-000", "when": when_es(entries[0].at, Local::now().year()),
+                    "text": "Hola, ¿cómo estás?", "raw": "eh hola cómo estás", "mode": "super", "app": "Notas",
+                    "duration": "32 s", "model": "modelo-de-prueba", "pasted": true,
+                },
+                // The cleanup changed nothing: the raw text is not sent twice.
+                {
+                    "id": "2026-11-10-170500-000", "when": when_es(entries[1].at, Local::now().year()),
+                    "text": "Listo.", "mode": "super", "app": "Notas",
+                    "duration": "32 s", "model": "modelo-de-prueba", "pasted": true,
+                },
+            ])
+        );
+        for key in ["id", "when", "text", "raw", "mode", "app", "duration", "model", "pasted"] {
+            assert!(PAGE.contains(&format!("d.{key}")), "the page never reads «{key}» of a dictation");
+        }
+        for key in ["enabled", "key", "mode", "modes", "vocabulary", "replacements", "model", "keep_audio_days"] {
+            assert!(PAGE.contains(&format!("d.{key}")), "the page never reads «{key}» of the dictation settings");
+        }
+        // Only the newest rows travel.
+        let many: Vec<Dictation> = (0..DICTATION_ROWS + 5).map(|_| dictation(1, "a", "a")).collect();
+        let json: serde_json::Value = serde_json::from_str(&dictations_json(&many)).unwrap();
+        assert_eq!(json.as_array().unwrap().len(), DICTATION_ROWS);
+    }
+
+    #[test]
+    fn dictation_clicks_parse_and_are_not_menu_actions() {
+        assert_eq!(UiCommand::parse("dictation_copy:3"), Some(UiCommand::DictationCopy(3)));
+        assert_eq!(UiCommand::parse("dictation_paste:0"), Some(UiCommand::DictationPaste(0)));
+        assert_eq!(UiCommand::parse("dictation_paste:x"), None);
+        assert_eq!(UiCommand::parse("dictation_mode:voz"), Some(UiCommand::DictationMode("voz".to_string())));
+        assert_eq!(UiCommand::parse("dictation_mode:"), None);
+        assert_eq!(UiCommand::parse("permission:mic"), Some(UiCommand::Permission(Permission::Microphone)));
+        assert_eq!(
+            UiCommand::parse("permission:accessibility"),
+            Some(UiCommand::Permission(Permission::Accessibility))
+        );
+        assert_eq!(UiCommand::parse("permission:input"), Some(UiCommand::Permission(Permission::InputMonitoring)));
+        assert_eq!(UiCommand::parse("permission:root"), None);
+        for command in [
+            UiCommand::DictationCopy(0),
+            UiCommand::DictationPaste(0),
+            UiCommand::DictationMode("voz".to_string()),
+            UiCommand::Permission(Permission::Microphone),
+        ] {
+            assert!(command.action(&[], &[], &[]).is_none());
+        }
+        for sent in ["'dictation_copy:'", "'dictation_paste:'", "'dictation_mode:'"] {
+            assert!(PAGE.contains(sent), "the page never sends {sent}");
+        }
+        for which in ["mic", "accessibility", "input"] {
+            assert!(PAGE.contains(&format!("data-send=\"permission:{which}\"")));
+            assert!(PAGE.contains(&format!("id=\"perm-{which}\"")));
+        }
+        // ⌘1 to ⌘6, in the order of the sidebar.
+        assert!(PAGE.contains("const TABS = ['inicio', 'notas', 'grabaciones', 'resumen', 'config', 'dictado'];"));
     }
 
     #[test]
@@ -856,7 +1047,7 @@ mod tests {
         let mut expected = vec![
             "version", "recording", "timer", "source", "hotkey", "mode", "video_supported", "processing",
             "failed", "summary", "spend", "has_key", "recordings", "level", "pill", "keep_days",
-            "notes_dir",
+            "notes_dir", "dictation", "permissions",
         ];
         expected.sort_unstable();
         let mut sorted = keys.clone();

@@ -49,7 +49,8 @@ Además del menú, stt-md tiene una ventana de escritorio (860×600, con barra l
 - **Notas:** todo el historial, de la más nueva a la más antigua, con un buscador que cubre todas las notas (también las que están en la carpeta de notas y no en el historial reciente); cada fila tiene título, fecha, duración y la primera línea del resumen. A la derecha, el resumen y botones para abrir la nota, mostrarla en su carpeta y mostrar la grabación.
 - **Grabaciones:** cuánto ocupa la carpeta y la lista de grabaciones: fecha, duración, tamaño, si es audio o audio + pantalla y la nota que salió de ella, con botones para mostrarla en Finder y abrir la nota. Desde la ventana no se borra nada. También lo que está en proceso y las reuniones sin procesar, con «Reintentar».
 - **Resumen y gasto:** el modelo que resume, la API key y el gasto del mes.
-- **Configuración:** filas agrupadas para el modo de captura, la API key, la carpeta de notas, `config.toml` y el log.
+- **Configuración:** filas agrupadas para el modo de captura, la API key, los permisos de macOS (micrófono, Accesibilidad y Monitoreo de entrada, cada uno con su estado y un botón que abre el panel de Ajustes del Sistema que corresponde), la carpeta de notas, `config.toml` y el log.
+- **Dictado:** el modo activo, el atajo, el vocabulario y el historial de dictados, del más nuevo al más antiguo, con buscador y botones «Copiar» y «Pegar de nuevo» en cada uno. Ver [Dictado](#dictado).
 
 Cómo se comporta:
 
@@ -57,7 +58,7 @@ Cómo se comporta:
 - **Mientras está abierta** la app aparece en el Dock y en Cmd-Tab. Al cerrarla (botón rojo o ⌘W) vuelve a vivir solo en la menubar; la grabación y la cola siguen igual.
 - **Al iniciar sesión no se abre:** el arranque automático deja solo el ícono de la menubar.
 - **Salir** desde la ventana (o con ⌘Q) hace lo mismo que «Salir» en el menú: lo que se esté grabando queda en cola.
-- **Teclado:** ⌘1 a ⌘5 cambian de sección y ⌘F busca en las notas.
+- **Teclado:** ⌘1 a ⌘6 cambian de sección (las cinco de antes conservan su número; Dictado es ⌘6) y ⌘F busca en las notas, o en los dictados si se está en Dictado.
 
 Con `recording_pill = true` en `config.toml`, mientras se graba con la ventana cerrada aparece una píldora flotante, siempre encima, con el reloj, el nivel y un botón para detener; doble clic en ella abre la ventana.
 
@@ -68,6 +69,103 @@ La ventana y la píldora siguen la apariencia de macOS y cambian en vivo con ell
 ### El ícono
 
 El ícono nuevo es un anillo de una sola línea con una onda que se convierte en líneas de texto y el punto Niebla, sobre una ficha Cal. El original es `assets/icon.svg`; `AppIcon.icns`, `icon.png` e `icon-256.png` salen de él. El glifo de la menubar es `assets/tray.svg` (`tray.png`, 36 px), cargado como imagen plantilla para que macOS lo pinte según el tema.
+
+## Dictado
+
+Además de grabar reuniones, stt-md dicta en cualquier app: se pulsa una tecla, se habla, y el texto aparece donde está el cursor. Es independiente de las reuniones: usa solo el micrófono, no crea ninguna nota y se puede dictar mientras se graba una reunión sin tocarla.
+
+### El atajo
+
+Por defecto es la tecla **⌘ derecha, sola**:
+
+- **Un toque** (menos de 300 ms) empieza a escuchar; otro toque termina.
+- **Mantenerla** es pulsar para hablar: se dicta mientras está abajo y termina al soltarla.
+- **Esc** cancela y descarta lo dicho.
+- ⌘ derecha junto con otra tecla (⌘C, ⌘Tab, ⌘ + clic) sigue siendo un atajo normal y no dicta nada. La ⌘ izquierda nunca dicta.
+
+Mientras escucha aparece una píldora flotante con el reloj y el nivel del micrófono; al soltar dice «transcribiendo…», luego «puliendo…», y se va cuando el texto está pegado. No recibe clics ni toma el foco, así que el cursor se queda en la app donde se va a pegar.
+
+Un dictado olvidado se corta solo a los 10 minutos (`max_secs`).
+
+### Qué hace con lo dictado
+
+1. Whisper transcribe en local, con Metal. El modelo queda cargado en memoria entre dictados (se suelta tras 15 minutos sin usarlo) y empieza a transcribir mientras todavía se está hablando: un dictado largo se corta en las pausas en trozos de hasta 28 s, y al soltar la tecla solo falta el último.
+2. Según el **modo**:
+   - `super` (por defecto): un modelo de lenguaje limpia el texto. Conserva las palabras y el español de Chile, corrige puntuación, mayúsculas y tildes, quita muletillas y falsos comienzos, no agrega nada, y adapta el formato a la app que está al frente (más corto y sin formato en un chat, con párrafos y listas en un editor, texto plano en una terminal). Recibe el nombre de la app y el título de la ventana; con `selected_text_context = true`, también el texto seleccionado. Usa Gemini si hay API key y, si no hay o falla, el modelo local de Ollama; si los dos fallan se pega la transcripción tal cual y se avisa.
+   - `voz`: la transcripción tal cual, sin modelo de lenguaje.
+   - Se pueden definir más modos en `config.toml`, cada uno con sus instrucciones.
+3. Se aplican los **reemplazos** (palabra completa, sin distinguir mayúsculas).
+4. El texto se pone en el portapapeles, se envía ⌘V a la app que está al frente y se devuelve al portapapeles lo que tenía antes. Sin el permiso de Accesibilidad no se puede enviar ⌘V: el texto queda en el portapapeles y una notificación lo dice.
+
+Cada dictado queda en el historial (`dictation/history.jsonl` en la carpeta de datos de la app, junto a `config.toml`): el texto pegado, la transcripción original, el modo, la app, la duración y la hora. Se guarda antes de intentar pegar, así que un pegado que falla nunca pierde el texto. El audio de cada dictado se guarda en `dictation/audio/` durante 7 días (`keep_audio_days`; con 0 no se guarda).
+
+Cada dictado deja en `stt-md.log` una línea con sus tiempos, contados desde que se suelta la tecla:
+
+```
+[stt-md] dictation: 31.20s of audio · raw text 1.84s after release (1.80s decoding the last 9.3s; 1 piece(s) decoded while speaking; model load 0.00s) · llm 1.21s (gemini-3.8-flash) · text ready 3.10s after release · pasted · mode super · app Slack
+```
+
+### Configuración
+
+Todo vive en la tabla `[dictation]` de `config.toml`; estos son los valores por defecto:
+
+```toml
+[dictation]
+enabled = true
+key = "right_cmd"            # right_cmd, left_cmd, right_option, left_option, right_shift,
+                             # left_shift, right_control, left_control, fn. Se lee al abrir la app.
+tap_ms = 300                 # más corto que esto es un toque; más largo, pulsar para hablar
+chord_ms = 1500              # otra tecla antes de esto lo vuelve un atajo normal y descarta el dictado
+mode = "super"               # el modo por defecto; el elegido en la ventana tiene prioridad
+whisper_model_filename = "ggml-large-v3-turbo-q5_0.bin"   # si no está, se usa el de las reuniones
+unload_after_min = 15        # el modelo se suelta tras este tiempo sin dictar
+keep_audio_days = 7
+llm_timeout_secs = 12        # cuánto se espera a cada modelo antes de pasar al siguiente
+selected_text_context = false
+restore_clipboard_ms = 400   # cuánto se espera tras ⌘V antes de devolver el portapapeles
+max_secs = 600
+sounds = true
+vocabulary = ["Zorzal", "ñandú-cli"]
+
+[[dictation.replacements]]
+original = "sorsal"
+with = "Zorzal"
+
+[dictation.modes.correo]     # un modo propio; `super` y `voz` existen siempre
+llm = true
+prompt = "Redacta lo dictado como un correo breve y cordial, sin agregar información."
+```
+
+- `llm_model = "…"` usa para pulir un modelo distinto del que resume las reuniones.
+- El **vocabulario** se le pasa a Whisper como prompt inicial y al modelo de lenguaje, para que escriban esos términos así.
+- El modelo de voz por defecto para dictar es `large-v3-turbo` cuantizado (unos 570 MB), más liviano que el de las reuniones:
+
+  ```bash
+  curl -L -o ~/Library/Application\ Support/stt-md/models/ggml-large-v3-turbo-q5_0.bin \
+    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+  ```
+
+  Mientras ese archivo no exista, se dicta con el modelo de las reuniones.
+
+### Traer el vocabulario de Superwhisper
+
+```bash
+stt-md import-superwhisper <carpeta de Superwhisper>/settings/settings.json
+```
+
+Lee `vocabulary` y `replacements` de ese archivo y agrega a `[dictation]` lo que falte, sin duplicar (compara sin distinguir mayúsculas; si un reemplazo ya existe para la misma palabra, gana el que ya estaba). Conserva los comentarios de `config.toml`, y la app abierta toma el cambio sola.
+
+### Permisos
+
+| Permiso | Para qué | Sin él |
+|---|---|---|
+| Micrófono | Grabar reuniones y dictar | No se graba ni se dicta |
+| Monitoreo de entrada | Oír la tecla de dictado desde cualquier app | El atajo de dictado no funciona; todo lo demás sí |
+| Accesibilidad | Enviar ⌘V a la app que está al frente y leer el título de su ventana | El dictado queda en el portapapeles para pegarlo a mano |
+
+La app arranca y graba reuniones igual aunque falte cualquiera. El estado de cada uno está en **Configuración → Permisos de macOS**, con un botón que abre el panel correspondiente de Ajustes del Sistema. macOS suele pedir reabrir la app después de conceder Monitoreo de entrada. Como con la Grabación de pantalla, los permisos van atados a la firma de la app: con una firma ad-hoc hay que volver a concederlos tras cada compilación.
+
+Limitaciones conocidas: mientras un campo de contraseña tiene el foco macOS no entrega teclas a ninguna app, así que el atajo no responde ahí; ⌘V se envía por posición de tecla, que es la V en cualquier teclado QWERTY; y Esc también le llega a la app que está al frente.
 
 ## Pipeline
 
@@ -350,6 +448,16 @@ src/
 ├── history.rs           # notes written, for "Notas recientes"
 ├── logging.rs           # timestamped log file when there is no terminal
 ├── activity.rs          # keeps macOS from napping the app while it works
+├── dictation/           # dictado en cualquier app
+│   ├── hotkey.rs        # la tecla sola: toque, mantener, cancelar (lógica pura)
+│   ├── session.rs       # micrófono + whisper mientras se habla; chunker.rs corta en las pausas
+│   ├── controller.rs    # de soltar la tecla a pegar el texto; engine.rs mantiene el modelo cargado
+│   ├── prompt.rs / polish.rs / replacements.rs   # el pase de limpieza y los reemplazos
+│   ├── clipboard.rs     # portapapeles → ⌘V → portapapeles de vuelta (detrás de un trait)
+│   ├── history.rs       # historial en JSONL y audio por unos días
+│   ├── import.rs        # `stt-md import-superwhisper`
+│   ├── settings.rs      # la tabla [dictation] de config.toml
+│   └── macos.rs         # event tap, NSPasteboard, CGEvent, Accesibilidad, permisos
 ├── app_state.rs         # enum AppState { Idle, Recording }
 ├── config.rs            # TOML config in Application Support
 ├── paths.rs             # filesystem helpers (STT_MD_HOME moves everything)

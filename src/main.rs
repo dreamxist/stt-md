@@ -32,7 +32,9 @@ use tray_icon::TrayIcon;
 
 use app::icon;
 use app::menu::{pretty_hotkey, Action, AppMenu, RECENT_NOTES};
-use app::window::{AppWindow, Library, PageFailed, PageState, Pill, UiCommand};
+use app::window::{
+    dictations_json, AppWindow, Library, PageDictation, PageFailed, PagePermissions, PageState, Pill, UiCommand,
+};
 use app_state::AppState;
 use config::{Config, OutputMode};
 use jobs::{Job, JobEvent, JobStatus, SharedConfig};
@@ -414,6 +416,11 @@ struct App {
     dictation_pill: Option<Pill>,
     /// Set when a dictation starts and cleared once it has been shown.
     dictation_announce: Option<Instant>,
+    /// The key that dictates, as the window names it.
+    dictation_key: Option<&'static str>,
+    /// The history the page was last given, so `dictation_copy:<i>` finds
+    /// its text.
+    dictations: Vec<dictation::history::Entry>,
     ui_tx: Sender<String>,
     ui_rx: Receiver<String>,
     /// Wakes the loop from the page's message handler.
@@ -599,6 +606,8 @@ fn run() -> anyhow::Result<()> {
         dictation_stage: None,
         dictation_pill: None,
         dictation_announce: None,
+        dictation_key: None,
+        dictations: Vec::new(),
         library: Library::default(),
         library_tx,
         library_rx,
@@ -618,6 +627,13 @@ fn run() -> anyhow::Result<()> {
         last_config_check: Instant::now(),
         last_spend_refresh: Instant::now(),
     };
+    app.dictation_key = app
+        .dictation_hotkey
+        .as_ref()
+        .and_then(|_| TriggerKey::parse(&app.config().dictation.key))
+        .map(TriggerKey::label);
+    let keep_audio_days = app.config().dictation.keep_audio_days;
+    app.dictation.store().sweep_audio(keep_audio_days, SystemTime::now());
     app.refresh_summary_items();
     app.refresh_recent();
     app.refresh_recordings_item();
@@ -890,6 +906,7 @@ impl App {
                     Outcome::OnPasteboard => notifications::dictation_on_pasteboard(),
                     Outcome::Failed(error) => notifications::dictation_failed(error),
                 }
+                self.reload_dictations();
                 self.dictation_stage = match (self.dictation.is_listening(), self.dictation.is_busy()) {
                     (true, _) => Some(DictationStage::Listening),
                     (false, true) => Some(DictationStage::Transcribing),
@@ -1039,6 +1056,47 @@ impl App {
                 if let Some(window) = &self.window {
                     window.library(&self.library);
                 }
+                self.reload_dictations();
+            }
+            UiCommand::DictationCopy(i) => {
+                if let Some(entry) = self.dictations.get(i) {
+                    dictation::controller::copy(&entry.text);
+                }
+                return false;
+            }
+            UiCommand::DictationPaste(i) => {
+                if let Some(entry) = self.dictations.get(i).cloned() {
+                    let settle = Duration::from_millis(self.config().dictation.restore_clipboard_ms);
+                    // Off the loop: it waits for the other app to come to
+                    // the front and then for the paste to land.
+                    thread::spawn(move || {
+                        use dictation::controller::Repasted;
+                        match dictation::controller::paste_again(&entry, settle) {
+                            Repasted::Pasted => {}
+                            Repasted::NoPermission => notifications::dictation_on_pasteboard(),
+                            Repasted::AppGone => notifications::dictation_copied(&entry.app),
+                        }
+                    });
+                }
+                return false;
+            }
+            UiCommand::DictationMode(name) => {
+                if self.config().dictation.mode(&name).is_some() {
+                    if let Err(e) = std::fs::write(paths::dictation_mode_file(), &name) {
+                        eprintln!("[stt-md] could not save the dictation mode: {e}");
+                    }
+                    println!("[stt-md] dictation mode set to {name}");
+                }
+            }
+            UiCommand::Permission(permission) => {
+                use dictation_os::{Grant, Permission};
+                // macOS only lists an app under Microphone once it has asked,
+                // and it asks the first time the microphone is opened.
+                if permission == Permission::Microphone && permission.state() == Grant::NotAsked {
+                    let (tx, _rx) = unbounded();
+                    drop(recording::mic::MicCapture::start(tx));
+                }
+                permission.open_settings();
             }
             UiCommand::Close => self.close_window = true,
             // The window and the pill are never up together.
@@ -1619,7 +1677,40 @@ impl App {
             pill: cfg.recording_pill,
             keep_days: cfg.keep_recordings_days,
             notes_dir: cfg.notes_root().display().to_string(),
+            dictation: self.page_dictation(&cfg),
+            permissions: PagePermissions {
+                mic: dictation_os::Permission::Microphone.state().word(),
+                accessibility: dictation_os::Permission::Accessibility.state().word(),
+                input: dictation_os::Permission::InputMonitoring.state().word(),
+            },
         }
+    }
+
+    fn page_dictation(&self, cfg: &Config) -> PageDictation {
+        let picked = std::fs::read_to_string(paths::dictation_mode_file()).ok();
+        PageDictation {
+            enabled: cfg.dictation.enabled,
+            key: self.dictation_key,
+            mode: cfg.dictation.active_mode(picked.as_deref()).0,
+            modes: cfg.dictation.mode_names(),
+            vocabulary: cfg.dictation.vocabulary.clone(),
+            replacements: cfg.dictation.replacements.len(),
+            model: cfg
+                .dictation_whisper_model_path()
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            keep_audio_days: cfg.dictation.keep_audio_days,
+        }
+    }
+
+    /// Reads the dictation history again for the window, when it is open.
+    fn reload_dictations(&mut self) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        self.dictations = self.dictation.store().load();
+        window.dictations(&dictations_json(&self.dictations));
     }
 
     fn refresh_summary_items(&mut self) {

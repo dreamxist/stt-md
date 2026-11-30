@@ -316,15 +316,31 @@ fn finish(
     }
 }
 
-/// Puts a text from the history back where the cursor is: the app it was
-/// dictated into is brought to the front first, when it is still running.
-pub fn paste_again(entry: &Entry, restore_after: Duration) -> Inserted {
-    let brought = entry.bundle_id.as_deref().is_some_and(macos::activate);
-    if brought {
-        // The app needs a moment to become the one that gets the keys.
-        thread::sleep(Duration::from_millis(350));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repasted {
+    Pasted,
+    /// No Accessibility permission; the text is on the pasteboard.
+    NoPermission,
+    /// The app it was dictated into is not running; the text is on the
+    /// pasteboard.
+    AppGone,
+}
+
+/// Puts a text from the history back where the cursor is, in the app it was
+/// dictated into. The click came from this app's own window, so pasting
+/// right away would paste into that window: the other app is brought to
+/// the front first, and when it is gone the text is only copied.
+pub fn paste_again(entry: &Entry, restore_after: Duration) -> Repasted {
+    if !entry.bundle_id.as_deref().is_some_and(macos::activate) {
+        copy(&entry.text);
+        return Repasted::AppGone;
     }
-    clipboard::insert(&SystemPasteboard, &SystemKeys, &entry.text, || thread::sleep(restore_after))
+    // The app needs a moment to become the one that gets the keys.
+    thread::sleep(Duration::from_millis(350));
+    match clipboard::insert(&SystemPasteboard, &SystemKeys, &entry.text, || thread::sleep(restore_after)) {
+        Inserted::Pasted => Repasted::Pasted,
+        Inserted::OnPasteboard => Repasted::NoPermission,
+    }
 }
 
 /// Leaves a text from the history on the pasteboard.

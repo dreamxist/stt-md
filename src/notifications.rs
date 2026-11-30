@@ -186,3 +186,12 @@ pub fn dictation_raw(reason: &str) {
         &format!("El modelo no respondió, así que se pegó la transcripción tal cual. {reason}"),
     );
 }
+
+pub fn dictation_copied(app: &str) {
+    let body = if app.is_empty() {
+        "No se sabe en qué app se dictó. Quedó en el portapapeles: pégalo con ⌘V.".to_string()
+    } else {
+        format!("{app} ya no está abierta. Quedó en el portapapeles: pégalo con ⌘V.")
+    };
+    notify("Dictado copiado", &body);
+}
