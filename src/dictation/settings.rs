@@ -79,6 +79,16 @@ pub struct DictationConfig {
     /// A dictation left running stops by itself after this many seconds.
     pub max_secs: u64,
     pub sounds: bool,
+    /// How long after the key goes down the floating recorder and the
+    /// sound wait. 0 is at once; a few hundred keeps them from flashing
+    /// when the key is mostly used for ordinary shortcuts.
+    pub announce_ms: u64,
+    /// Load the whisper model when the app starts, so the first dictation
+    /// does not wait for it. It is still let go after `unload_after_min`.
+    pub preload_model: bool,
+    /// Show what whisper heard in the floating recorder while the language
+    /// model cleans it. Only the cleaned text is ever pasted.
+    pub show_raw_in_pill: bool,
     /// Names and jargon, spelled the way they should be written.
     pub vocabulary: Vec<String>,
     pub replacements: Vec<Replacement>,
@@ -131,6 +141,18 @@ pub fn set_llm(config: &str, endpoint: &Endpoint) -> Result<String> {
     Ok(doc.to_string())
 }
 
+/// Sets a yes-or-no key of the `[dictation]` table of `config`, keeping
+/// the comments and everything else in the file.
+pub fn set_flag(config: &str, key: &str, on: bool) -> Result<String> {
+    let mut doc: Document = config.parse().context("config.toml no se pudo leer")?;
+    if !doc.contains_key("dictation") {
+        doc["dictation"] = Item::Table(Table::new());
+    }
+    let dictation = doc["dictation"].as_table_like_mut().context("«dictation» no es una tabla")?;
+    dictation.insert(key, toml_edit::value(on));
+    Ok(doc.to_string())
+}
+
 fn builtin_mode(name: &str) -> Option<ModeConfig> {
     match name {
         MODE_SUPER => Some(ModeConfig { llm: true, prompt: None }),
@@ -156,6 +178,9 @@ impl Default for DictationConfig {
             restore_clipboard_ms: 400,
             max_secs: 600,
             sounds: true,
+            announce_ms: 0,
+            preload_model: true,
+            show_raw_in_pill: false,
             vocabulary: Vec::new(),
             replacements: Vec::new(),
             modes: [MODE_SUPER, MODE_VOZ]
@@ -216,6 +241,27 @@ mod tests {
         assert_eq!(cfg.active_mode(None).0, "super");
         assert!(cfg.active_mode(None).1.llm);
         assert!(!cfg.mode("voz").unwrap().llm);
+    }
+
+    #[test]
+    fn a_switch_of_the_window_is_one_key_of_the_table() {
+        let before = "# mi configuración\n[dictation]\n# la tecla\nkey = \"right_cmd\"\n\n[dictation.modes.correo]\nllm = true\n";
+        let on = set_flag(before, "show_raw_in_pill", true).unwrap();
+        assert!(on.contains("# la tecla") && on.contains("# mi configuración"));
+        let cfg = parse(&on);
+        assert!(cfg.show_raw_in_pill);
+        assert_eq!(cfg.key, "right_cmd");
+        assert!(cfg.mode("correo").is_some());
+        // Off again: the key is rewritten, not added twice.
+        let off = set_flag(&on, "show_raw_in_pill", false).unwrap();
+        assert!(!parse(&off).show_raw_in_pill);
+        assert_eq!(off.matches("show_raw_in_pill").count(), 1);
+        // No table yet, and a file that is not TOML.
+        assert!(parse(&set_flag("", "show_raw_in_pill", true).unwrap()).show_raw_in_pill);
+        assert!(set_flag("esto no es = = toml", "show_raw_in_pill", true).is_err());
+        // What the floating recorder does unless the file says otherwise.
+        let defaults = DictationConfig::default();
+        assert_eq!((defaults.announce_ms, defaults.preload_model, defaults.show_raw_in_pill), (0, true, false));
     }
 
     #[test]

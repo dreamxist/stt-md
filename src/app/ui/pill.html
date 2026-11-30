@@ -25,19 +25,12 @@ body{border:1px solid var(--linea);display:flex;align-items:center;gap:10px;padd
 button{flex:none;width:28px;height:28px;border-radius:50%;border:0;background:var(--texto);display:flex;align-items:center;justify-content:center;cursor:default}
 button:hover{opacity:.85}
 button span{width:10px;height:10px;border-radius:2px;background:var(--fondo)}
-/* A dictation: nothing to click, and a word instead of the meter once the key is up. */
-#etapa{display:none;flex:1;font:400 12px var(--mono);letter-spacing:.02em}
-.dictado{padding-right:14px}
-.dictado button{display:none}
-.dictado.espera #reloj,.dictado.espera #onda{display:none}
-.dictado.espera #etapa{display:block}
 </style>
 </head>
 <body title="Doble clic: abrir la ventana">
 <span class="punto"></span>
 <span id="reloj">00:00</span>
 <div id="onda" aria-hidden="true"></div>
-<span id="etapa"></span>
 <button id="detener" title="Detener reunión" aria-label="Detener reunión"><span></span></button>
 <script>
 const send = (message) => window.ipc.postMessage(message);
@@ -50,16 +43,6 @@ window.sttLevel = (level) => {
   levels.shift();
   levels.push(Math.min(1, Math.sqrt(Math.max(0, level)) * 2.4));
   bars.forEach((bar, i) => { bar.style.height = (2 + levels[i] * 20) + 'px'; });
-};
-// The dictation pill: listening shows the timer and the meter, then the
-// stage in a word until the text is pasted.
-window.sttDictation = (d) => {
-  const listening = d.stage === 'escuchando';
-  document.body.classList.add('dictado');
-  document.body.classList.toggle('espera', !listening);
-  document.body.removeAttribute('title');
-  document.getElementById('reloj').textContent = d.timer;
-  document.getElementById('etapa').textContent = listening ? '' : d.stage + '…';
 };
 window.sttRender = (s) => { document.getElementById('reloj').textContent = s.timer; };
 document.getElementById('detener').onclick = () => send('toggle');

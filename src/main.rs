@@ -33,7 +33,7 @@ use tray_icon::TrayIcon;
 use app::icon;
 use app::menu::{pretty_hotkey, Action, AppMenu, RECENT_NOTES};
 use app::window::{
-    dictations_json, seconds_es, AppWindow, Library, PageDictation, PageDictationLlm, PageFailed, PageModelStat,
+    dictation_timer, dictations_json, seconds_es, AppWindow, DictationPill, DICTATION_PILL_LEAVE, Library, PageDictation, PageDictationLlm, PageFailed, PageModelStat,
     PagePermissions, PagePreset, PageState, PageTest, Pill, UiCommand,
 };
 use app_state::AppState;
@@ -65,7 +65,7 @@ const SPEND_REFRESH: Duration = Duration::from_secs(60);
 /// How long a dictation waits before it shows its pill and plays its sound.
 /// The key that starts it is also half of every ⌘ shortcut typed with that
 /// hand, and those are over, and cancelled, well inside this.
-const DICTATION_ANNOUNCE: Duration = Duration::from_millis(220);
+const TICK_DICTATION: Duration = Duration::from_millis(33);
 
 const USAGE: &str = "\
 stt-md                 abre la app en la menubar
@@ -299,6 +299,23 @@ fn configure_key(backend: &Backend) {
     }
 }
 
+/// Rewrites `config.toml` with what `edit` makes of it, the way a hand
+/// edit would have left it.
+fn edit_config(edit: impl FnOnce(&str) -> anyhow::Result<String>) -> anyhow::Result<()> {
+    // The file itself, not a link to it: moving the new one over a link
+    // would cut the config loose from where it is really kept.
+    let path = Config::config_path();
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let text = edit(&std::fs::read_to_string(&path)?)?;
+    // Never leave a file the app cannot read back.
+    toml::from_str::<Config>(&text)?;
+    // Whole or not at all: written beside the file and moved over it, so
+    // a write cut short cannot leave half a config.
+    let beside = path.with_extension("toml.tmp");
+    std::fs::write(&beside, text)?;
+    Ok(std::fs::rename(&beside, &path)?)
+}
+
 /// What the threads behind the dictation-model buttons send back.
 enum LlmNews {
     /// OpenRouter's list, or why it could not be read.
@@ -491,15 +508,31 @@ struct App {
     pill: Option<Pill>,
 
     dictation: Dictation,
-    dictation_keys: Receiver<DictationKey>,
+    /// With the moment the key event arrived, to time what follows it.
+    dictation_keys: Receiver<(DictationKey, Instant)>,
     dictation_events: Receiver<DictationEvent>,
     /// `None` when the shortcut is turned off or its key does not parse.
     dictation_hotkey: Option<Hotkey>,
     dictation_stage: Option<DictationStage>,
-    /// Kept between dictations, hidden; made at the first one.
-    dictation_pill: Option<Pill>,
-    /// Set when a dictation starts and cleared once it has been shown.
+    /// Kept between dictations, hidden; made when the app starts.
+    dictation_pill: Option<DictationPill>,
+    dictation_pill_tried: bool,
+    /// On screen, fading away or not.
+    dictation_pill_up: bool,
+    /// When the fading capsule's window is to be put away.
+    dictation_pill_leaving: Option<Instant>,
+    /// The stage, second and transcript the capsule was last told.
+    dictation_pill_drawn: Option<(DictationStage, u64, bool)>,
+    /// Only with `dictation.announce_ms`: when the recorder is due.
     dictation_announce: Option<Instant>,
+    /// When the key of the dictation under way went down.
+    dictation_key_at: Option<Instant>,
+    /// What whisper heard, while the language model cleans it.
+    dictation_raw: Option<String>,
+    /// Levels sent to the capsule in this dictation, for the log.
+    dictation_meter_pushes: u32,
+    /// Held while a dictation is under way; see [`KeepAwake::responsive`].
+    dictation_awake: Option<KeepAwake>,
     /// The key that dictates, as the window names it.
     dictation_key: Option<&'static str>,
     /// The history the page was last given, so `dictation_copy:<i>` finds
@@ -667,7 +700,7 @@ fn run() -> anyhow::Result<()> {
     let dictation_hotkey = start_dictation_hotkey(&cfg.read().dictation, {
         let proxy = proxy.clone();
         move |command| {
-            let _ = dictation_keys_tx.send(command);
+            let _ = dictation_keys_tx.send((command, Instant::now()));
             let _ = proxy.send_event(());
         }
     });
@@ -705,7 +738,15 @@ fn run() -> anyhow::Result<()> {
         dictation_hotkey,
         dictation_stage: None,
         dictation_pill: None,
+        dictation_pill_tried: false,
+        dictation_pill_up: false,
+        dictation_pill_leaving: None,
+        dictation_pill_drawn: None,
         dictation_announce: None,
+        dictation_key_at: None,
+        dictation_raw: None,
+        dictation_meter_pushes: 0,
+        dictation_awake: None,
         dictation_key: None,
         dictations: Vec::new(),
         dictation_backend: None,
@@ -742,6 +783,13 @@ fn run() -> anyhow::Result<()> {
         .as_ref()
         .and_then(|_| TriggerKey::parse(&app.config().dictation.key))
         .map(TriggerKey::label);
+    if app.dictation_hotkey.is_some() {
+        sounds::dictation::prepare();
+        let cfg = app.config();
+        if cfg.dictation.preload_model {
+            app.dictation.preload(cfg.dictation_whisper_model_path());
+        }
+    }
     let keep_audio_days = app.config().dictation.keep_audio_days;
     app.dictation.store().sweep_audio(keep_audio_days, SystemTime::now());
     app.refresh_summary_items();
@@ -788,9 +836,14 @@ fn run() -> anyhow::Result<()> {
             *control_flow = ControlFlow::Exit;
             return;
         }
-        let sleep = if app.dictation_announce.is_some() {
-            // The pill is due in a fraction of a second.
+        let sleep = if app.dictation_announce.is_some() || app.dictation_pill_leaving.is_some() {
+            // The recorder is due, or due to go, in a fraction of a second.
             Duration::from_millis(40)
+        } else if app.dictation.is_listening() {
+            // The capsule draws its bars at the screen's pace and eases
+            // toward the level it was last told; told less often than
+            // this, the bars lag behind the voice.
+            TICK_DICTATION
         } else if app.has_meter() {
             TICK_METER
         } else if app.is_busy() {
@@ -875,8 +928,12 @@ impl App {
         while self.hotkey_rx.try_recv().is_ok() {
             self.toggle();
         }
-        while let Ok(command) = self.dictation_keys.try_recv() {
-            self.handle_dictation_key(command);
+        // Made ahead of the first dictation, which then only has to show it.
+        if self.config().dictation.enabled {
+            self.open_dictation_pill(target);
+        }
+        while let Ok((command, at)) = self.dictation_keys.try_recv() {
+            self.handle_dictation_key(command, at, target);
         }
         while let Ok(event) = self.dictation_events.try_recv() {
             self.handle_dictation_event(event);
@@ -952,6 +1009,10 @@ impl App {
         if self.last_redraw.elapsed() >= REDRAW {
             self.redraw();
         }
+        self.dictation_awake = match (self.dictation.is_busy(), self.dictation_awake.take()) {
+            (true, held) => held.or_else(|| Some(KeepAwake::responsive("dictando"))),
+            (false, _) => None,
+        };
         self.keep_awake = match (self.is_busy(), self.keep_awake.take()) {
             (true, held) => held.or_else(|| Some(KeepAwake::begin("grabando o procesando una reunión"))),
             (false, _) => None,
@@ -967,21 +1028,25 @@ impl App {
 
     // --- dictation ---------------------------------------------------------
 
-    fn handle_dictation_key(&mut self, command: DictationKey) {
+    fn handle_dictation_key(&mut self, command: DictationKey, at: Instant, target: &EventLoopWindowTarget<()>) {
         match command {
-            DictationKey::Start => self.start_dictation(),
+            DictationKey::Start => self.start_dictation(at, target),
             DictationKey::Stop => self.stop_dictation(),
+            // The key was the start of an ordinary shortcut: whatever was
+            // shown goes away at once and without a sound.
             DictationKey::Cancel => {
                 self.dictation.cancel();
                 self.dictation_announce = None;
                 self.dictation_stage = None;
+                self.put_away_dictation_pill();
             }
         }
     }
 
     /// A meeting being recorded is left alone: the dictation opens its own
     /// stream on the microphone and never touches the meeting's session.
-    fn start_dictation(&mut self) {
+    /// `key_at` is when the key went down.
+    fn start_dictation(&mut self, key_at: Instant, target: &EventLoopWindowTarget<()>) {
         let cfg = self.config();
         // The listener was installed at launch; the config may have turned
         // dictation off since.
@@ -994,16 +1059,91 @@ impl App {
         let picked = std::fs::read_to_string(paths::dictation_mode_file()).ok();
         // Asked now, while the app the text is meant for is still in front.
         let front = dictation_os::frontmost_app();
+        self.dictation_raw = None;
+        self.dictation_key_at = Some(key_at);
+        let wait = Duration::from_millis(cfg.dictation.announce_ms);
+        // Before the microphone is opened, which takes longer than either:
+        // the key has to feel answered the moment it goes down.
+        if wait.is_zero() {
+            self.announce_dictation(target);
+        }
+        let opening = Instant::now();
         match self.dictation.start(cfg, picked.as_deref(), front) {
-            Ok(()) => self.dictation_announce = Some(Instant::now() + DICTATION_ANNOUNCE),
+            Ok(()) => {
+                println!(
+                    "[stt-md] dictation start: mic_open={}ms key_to_listening={}ms",
+                    opening.elapsed().as_millis(),
+                    key_at.elapsed().as_millis()
+                );
+                self.dictation_stage = Some(DictationStage::Listening);
+                if !wait.is_zero() {
+                    self.dictation_announce = Some(Instant::now() + wait);
+                }
+            }
             Err(e) => {
                 eprintln!("[stt-md] could not start a dictation: {e:#}");
                 notifications::dictation_unavailable(&format!("{e:#}"));
+                self.put_away_dictation_pill();
                 if let Some(hotkey) = &self.dictation_hotkey {
                     hotkey.reset();
                 }
             }
         }
+    }
+
+    /// Shows the floating recorder and plays the start sound. The times
+    /// logged run from the key going down to each call returning, which is
+    /// as close to "seen" and "heard" as the app can tell.
+    fn announce_dictation(&mut self, target: &EventLoopWindowTarget<()>) {
+        let key_at = self.dictation_key_at.unwrap_or_else(Instant::now);
+        self.open_dictation_pill(target);
+        if let Some(pill) = &self.dictation_pill {
+            pill.state(DictationStage::Listening.word(), &dictation_timer(0), None);
+            pill.level(0.0);
+            pill.show(target);
+        }
+        self.dictation_pill_up = true;
+        self.dictation_pill_leaving = None;
+        self.dictation_pill_drawn = None;
+        self.dictation_meter_pushes = 0;
+        let key_to_pill = key_at.elapsed();
+        self.play_dictation_sound(sounds::dictation::play_start);
+        println!(
+            "[stt-md] dictation start: key_to_pill={}ms key_to_sound={}ms",
+            key_to_pill.as_millis(),
+            key_at.elapsed().as_millis()
+        );
+    }
+
+    /// Makes the floating recorder, hidden, if there is none yet. Tried
+    /// once: a web view that could not be made will not be the next time.
+    fn open_dictation_pill(&mut self, target: &EventLoopWindowTarget<()>) {
+        if self.dictation_pill.is_some() || std::mem::replace(&mut self.dictation_pill_tried, true) {
+            return;
+        }
+        let opened = DictationPill::open(target, |message| {
+            // "meter:<levels received>:<frames drawn>", once per dictation:
+            // tells a meter that was not fed from one that was not drawn.
+            if let Some((pushes, frames)) = message.strip_prefix("meter:").and_then(|m| m.split_once(':')) {
+                println!("[stt-md] dictation pill: levels_received={pushes} frames_drawn={frames}");
+            }
+        });
+        match opened {
+            Ok(pill) => self.dictation_pill = Some(pill),
+            Err(e) => eprintln!("[stt-md] could not open the dictation pill: {e:#}"),
+        }
+    }
+
+    /// Off the screen now, with no fade: for a key press that was not a
+    /// dictation after all.
+    fn put_away_dictation_pill(&mut self) {
+        if let Some(pill) = &self.dictation_pill {
+            pill.state("fuera", "", None);
+            pill.hide();
+        }
+        self.dictation_pill_up = false;
+        self.dictation_pill_leaving = None;
+        self.dictation_pill_drawn = None;
     }
 
     fn stop_dictation(&mut self) {
@@ -1013,7 +1153,8 @@ impl App {
         self.dictation.stop();
         self.dictation_announce = None;
         self.dictation_stage = Some(DictationStage::Transcribing);
-        self.play_dictation_sound(sounds::play_stop);
+        self.play_dictation_sound(sounds::dictation::play_stop);
+        println!("[stt-md] dictation pill: levels_sent={}", self.dictation_meter_pushes);
     }
 
     /// Not while a meeting is being recorded: the sound would go into it.
@@ -1032,6 +1173,11 @@ impl App {
                     self.dictation_stage = Some(stage);
                 }
             }
+            DictationEvent::Raw(text) => {
+                if !self.dictation.is_listening() {
+                    self.dictation_raw = Some(text);
+                }
+            }
             DictationEvent::Done(outcome) => {
                 match &outcome {
                     Outcome::Pasted | Outcome::Silent => {}
@@ -1039,6 +1185,7 @@ impl App {
                     Outcome::Failed(error) => notifications::dictation_failed(error),
                 }
                 self.reload_dictations();
+                self.dictation_raw = None;
                 self.dictation_stage = match (self.dictation.is_listening(), self.dictation.is_busy()) {
                     (true, _) => Some(DictationStage::Listening),
                     (false, true) => Some(DictationStage::Transcribing),
@@ -1048,9 +1195,9 @@ impl App {
         }
     }
 
-    /// Shows the dictation pill while there is a dictation to show, and
-    /// keeps its timer, meter and stage current. Also where a dictation left
-    /// running is stopped.
+    /// Keeps the floating recorder's timer, meter and stage current while
+    /// there is a dictation to show, and lets it fade away after. Also
+    /// where a dictation left running is stopped.
     fn sync_dictation_pill(&mut self, target: &EventLoopWindowTarget<()>) {
         if self.dictation.is_listening() {
             let limit = Duration::from_secs(self.config().dictation.max_secs.max(1));
@@ -1063,8 +1210,16 @@ impl App {
             }
         }
         let Some(stage) = self.dictation_stage.filter(|_| self.dictation.is_busy()) else {
-            if let Some(pill) = &self.dictation_pill {
-                pill.hide();
+            // Over: the capsule fades, and its window goes once it has.
+            match self.dictation_pill_leaving {
+                None if self.dictation_pill_up => {
+                    if let Some(pill) = &self.dictation_pill {
+                        pill.state("fuera", "", None);
+                    }
+                    self.dictation_pill_leaving = Some(Instant::now() + DICTATION_PILL_LEAVE);
+                }
+                Some(due) if Instant::now() >= due => self.put_away_dictation_pill(),
+                _ => {}
             }
             return;
         };
@@ -1072,22 +1227,27 @@ impl App {
             Some(due) if Instant::now() < due => return,
             Some(_) => {
                 self.dictation_announce = None;
-                self.play_dictation_sound(sounds::play_start);
-                match &self.dictation_pill {
-                    Some(pill) => pill.show(target),
-                    None => match Pill::open_dictation(target) {
-                        Ok(pill) => self.dictation_pill = Some(pill),
-                        Err(e) => eprintln!("[stt-md] could not open the dictation pill: {e:#}"),
-                    },
-                }
+                self.announce_dictation(target);
             }
             None => {}
         }
-        if let Some(pill) = &self.dictation_pill {
-            pill.dictation(stage.word(), &mmss(self.dictation.elapsed().as_secs()));
-            if self.dictation.is_listening() {
-                pill.level(self.dictation.level());
-            }
+        let Some(pill) = &self.dictation_pill else {
+            return;
+        };
+        let listening = self.dictation.is_listening();
+        let raw = self
+            .dictation_raw
+            .as_deref()
+            .filter(|_| stage == DictationStage::Polishing && self.config().dictation.show_raw_in_pill);
+        // The page is told only what changed: this runs thirty times a second.
+        let drawn = (stage, self.dictation.elapsed().as_secs(), raw.is_some());
+        if self.dictation_pill_drawn != Some(drawn) {
+            self.dictation_pill_drawn = Some(drawn);
+            pill.state(stage.word(), &dictation_timer(drawn.1), raw);
+        }
+        if listening {
+            pill.level(self.dictation.level());
+            self.dictation_meter_pushes += 1;
         }
     }
 
@@ -1192,6 +1352,7 @@ impl App {
                 self.ask_openrouter_models();
             }
             UiCommand::DictationLlm(preset, model) => self.set_dictation_llm(preset, &model),
+            UiCommand::DictationRawPill(on) => self.set_dictation_flag("show_raw_in_pill", on),
             UiCommand::DictationKey => {
                 let tx = self.key_tx.clone();
                 let proxy = self.proxy.clone();
@@ -1365,9 +1526,6 @@ impl App {
     }
 
     fn theme_changed(&self, id: WindowId, theme: Theme) {
-        if let Some(pill) = self.dictation_pill.as_ref().filter(|p| p.id() == id) {
-            pill.set_theme(theme);
-        }
         if let Some(window) = self.window.as_ref().filter(|w| w.id() == id) {
             window.set_theme(theme);
         }
@@ -1881,23 +2039,7 @@ impl App {
     /// Writes the choice to `[dictation.llm]` in the config file, the same
     /// place a hand edit would go, and takes it up at once.
     fn set_dictation_llm(&mut self, preset: Preset, model: &str) {
-        // The file itself, not a link to it: moving the new one over a
-        // link would cut the config loose from where it is really kept.
-        let path = Config::config_path();
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        let written = std::fs::read_to_string(&path)
-            .map_err(anyhow::Error::from)
-            .and_then(|text| dictation::settings::set_llm(&text, &preset.endpoint(model)))
-            // Never leave a file the app cannot read back.
-            .and_then(|text| toml::from_str::<Config>(&text).map(|_| text).map_err(anyhow::Error::from))
-            // Whole or not at all: written beside the file and moved over
-            // it, so a write cut short cannot leave half a config.
-            .and_then(|text| {
-                let beside = path.with_extension("toml.tmp");
-                std::fs::write(&beside, text)?;
-                std::fs::rename(&beside, &path).map_err(anyhow::Error::from)
-            });
-        match written {
+        match edit_config(|text| dictation::settings::set_llm(text, &preset.endpoint(model))) {
             Ok(()) => {
                 println!("[stt-md] dictation model set to {model} ({})", preset.word());
                 self.dictation_test = None;
@@ -1906,6 +2048,19 @@ impl App {
             Err(e) => {
                 eprintln!("[stt-md] could not save the dictation model: {e:#}");
                 api_key::show_message("stt-md", &format!("No se pudo guardar el modelo en config.toml: {e:#}"));
+            }
+        }
+    }
+
+    fn set_dictation_flag(&mut self, key: &str, on: bool) {
+        match edit_config(|text| dictation::settings::set_flag(text, key, on)) {
+            Ok(()) => {
+                println!("[stt-md] dictation.{key} set to {on}");
+                self.reload_config_if_changed();
+            }
+            Err(e) => {
+                eprintln!("[stt-md] could not save dictation.{key}: {e:#}");
+                api_key::show_message("stt-md", &format!("No se pudo guardar en config.toml: {e:#}"));
             }
         }
     }
@@ -1964,6 +2119,7 @@ impl App {
                 .unwrap_or_default(),
             model_missing: cfg.missing_dictation_model(),
             keep_audio_days: cfg.dictation.keep_audio_days,
+            raw_in_pill: cfg.dictation.show_raw_in_pill,
             llm: self.page_dictation_llm(cfg),
         }
     }

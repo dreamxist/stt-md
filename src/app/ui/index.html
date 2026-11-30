@@ -288,6 +288,7 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
       <div class="filas">
         <div class="fila"><div class="que"><b>Modo</b><span>Qué se hace con lo dictado antes de pegarlo</span></div><div class="chips envuelve" id="dic-modos" role="group" aria-label="Modo de dictado"></div></div>
         <div class="fila"><div class="que"><b>Atajo</b><span id="dic-atajo-nota"></span></div><div class="atajo" id="dic-atajo"></div></div>
+        <div class="fila"><div class="que"><b>Ver lo dictado mientras se pule</b><span>La cápsula muestra la transcripción apenas está; se sigue pegando solo el texto pulido</span></div><div class="chips" id="dic-crudo" role="group" aria-label="Ver lo dictado mientras se pule"></div></div>
         <div class="fila"><div class="que"><b>Vocabulario</b><span id="dic-vocab"></span></div><button class="boton" data-send="config">Editar</button></div>
         <div class="fila"><div class="que"><b>Modelo de voz</b><span id="dic-audio"></span></div><span class="valor" id="dic-modelo"></span></div>
       </div>
@@ -548,6 +549,14 @@ function drawDictationSettings(d) {
       const b = el('button', '', name);
       b.setAttribute('aria-pressed', String(name === d.mode));
       b.onclick = () => send('dictation_mode:' + name);
+      return b;
+    }));
+  }
+  if (changed('dic-crudo', d.raw_in_pill)) {
+    $('dic-crudo').replaceChildren(...[['Sí', true], ['No', false]].map(([label, on]) => {
+      const b = el('button', '', label);
+      b.setAttribute('aria-pressed', String(on === d.raw_in_pill));
+      b.onclick = () => send('dictation_raw_pill:' + (on ? 'on' : 'off'));
       return b;
     }));
   }

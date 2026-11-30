@@ -11,6 +11,7 @@ pub mod clipboard;
 pub mod history;
 pub mod hotkey;
 pub mod import;
+pub mod meter;
 pub mod prompt;
 pub mod replacements;
 pub mod settings;
