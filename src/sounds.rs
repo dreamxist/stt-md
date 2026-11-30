@@ -65,7 +65,9 @@ pub mod dictation {
                 let sounds = [(START, load(START)), (STOP, load(STOP))];
                 while let Ok((path, since)) = rx.recv() {
                     let sound = sounds.iter().find(|(p, _)| *p == path).and_then(|(_, s)| s.as_ref());
-                    let played = match sound {
+                    // A pool per sound: this thread has none of its own, and
+                    // what AppKit autoreleases here would pile up for good.
+                    let played = objc2::rc::autoreleasepool(|_| match sound {
                         // SAFETY: plain messages to a live `NSSound`. Stopped
                         // first: one still ringing would not start again.
                         Some(sound) => unsafe {
@@ -73,7 +75,7 @@ pub mod dictation {
                             msg_send![&**sound, play]
                         },
                         None => false,
-                    };
+                    });
                     if !played {
                         play_async(path);
                     }
