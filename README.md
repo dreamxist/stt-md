@@ -2,13 +2,14 @@
 
 # `stt-md`
 
-**Graba tus reuniones y dicta en cualquier app. Transcribe en tu Mac. Deja Markdown.**
+**Graba tus reuniones y dicta en cualquier app. Transcribe en tu equipo. Deja Markdown.**
 
-App de barra de menús para macOS que convierte cada reunión en una nota Markdown con resumen, decisiones y tareas, y que además dicta texto donde esté el cursor. Whisper transcribe en local con Metal; el audio nunca sale del equipo. El resumen lo hace un modelo local (Ollama) o, si lo configuras, Gemini u otro proveedor compatible con OpenAI. Escribe en una carpeta de Markdown cualquiera o se integra con un vault estilo Obsidian.
+App de barra de menús para macOS (y, solo para reuniones, de bandeja en [Windows](#windows)) que convierte cada reunión en una nota Markdown con resumen, decisiones y tareas, y que además dicta texto donde esté el cursor. Whisper transcribe en local con Metal; el audio nunca sale del equipo. El resumen lo hace un modelo local (Ollama) o, si lo configuras, Gemini u otro proveedor compatible con OpenAI. Escribe en una carpeta de Markdown cualquiera o se integra con un vault estilo Obsidian.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85+-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-000000?logo=apple&logoColor=white)](https://www.apple.com/macos/)
+[![Windows](https://img.shields.io/badge/Windows-11%20x64-0078D4?logo=windows&logoColor=white)](#windows)
 [![Audio local](https://img.shields.io/badge/audio-100%25%20local-success)](#privacidad)
 [![Sin telemetría](https://img.shields.io/badge/sin-telemetr%C3%ADa-success)](#privacidad)
 
@@ -69,6 +70,59 @@ osascript -e 'tell application "System Events" to make login item at end \
 ```
 
 Para quitarlo: `osascript -e 'tell application "System Events" to delete login item "stt-md"'`.
+
+## Windows
+
+Hay una versión para Windows 11 de 64 bits que hace las reuniones: graba el micrófono y lo que suena en el PC, transcribe en el equipo y escribe la nota. El dictado, la grabación de pantalla, el aviso de reunión y el calendario son del Mac y no aparecen en Windows.
+
+### Instalarla
+
+1. Baja `stt-md-<versión>-setup.exe` de la última versión en [Releases](https://github.com/dreamxist/stt-md/releases/latest).
+2. Ábrelo. Windows va a mostrar «Windows protegió su PC»: haz click en **Más información** y después en **Ejecutar de todas formas**. Sale porque el instalador no está firmado; firmarlo cuesta un certificado que este proyecto no paga, y el aviso es el mismo para cualquier programa sin firma.
+3. El instalador no pide permisos de administrador: deja la app en tu usuario, agrega stt-md al menú Inicio y, al final, ofrece abrirla al iniciar sesión (se cambia después en Configuración).
+
+La primera vez que abre, la ventana baja el modelo de Whisper (unos 575 MB, con la barra de progreso a la vista; si se corta, **Reintentar** sigue desde cero sin dejar un archivo a medias) y pide la API key de Gemini, que queda en el Administrador de credenciales de Windows. Mientras el modelo no esté, el botón de grabar queda apagado.
+
+stt-md vive en la bandeja, junto al reloj (puede quedar escondida bajo la flecha `^`; arrástrala afuera para tenerla a mano). Un click abre el menú: **Empezar reunión**, **Detener**, la ventana. El atajo es `Ctrl+Alt+Shift+R`. Las notas caen en `Documentos\stt-md-notes`.
+
+Para desinstalarla: Configuración de Windows → Aplicaciones → stt-md. Tus notas, grabaciones y configuración quedan en su lugar.
+
+### Qué funciona y qué no
+
+| | Windows | Diferencia con el Mac |
+|---|---|---|
+| Micrófono y audio del PC | Sí | El audio del PC sale de la salida por defecto (loopback de WASAPI); si cambias de audífonos a parlantes en plena reunión, la grabación sigue en la salida que había al empezar |
+| Transcripción | Sí, en la CPU | Más lenta que en el Mac: una hora de reunión puede tardar varios minutos. Usa el modelo `q5_0`, más liviano |
+| Resumen | Gemini, Ollama u otro proveedor | Igual |
+| Nada se pierde (cola) | Sí | Igual |
+| Evitar que el PC se suspenda grabando | Sí | Igual |
+| Abrir al iniciar sesión | Sí, en Configuración | |
+| Notificaciones | Sí | Aparecen a nombre de PowerShell |
+| Sonidos al empezar y detener | No | |
+| Dictado, pantalla, aviso de reunión, calendario | No | |
+
+### Si algo falla
+
+Todo lo de la app está en `%APPDATA%\stt-md` (pega eso en la barra del Explorador): `config.toml`, `recordings\`, `queue\`, `models\` y `stt-md.log`. Para mandar el registro, abre el menú de la bandeja → Ajustes → **Ver registro**, o adjunta `%APPDATA%\stt-md\stt-md.log` tal cual. No trae audio ni la API key.
+
+Para probar todo el camino sin el menú, desde PowerShell:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\stt-md\stt-md.exe" --selftest 20
+```
+
+Graba 20 segundos (pon algo a sonar para probar el audio del PC), transcribe, resume y escribe una nota real. Lo que imprime queda además en `%APPDATA%\stt-md\selftest.log`, que es el archivo para mandar si falla.
+
+### Compilarla
+
+En Windows 11 x64, con [Rust](https://rustup.rs), las Build Tools de Visual Studio (C++), [CMake](https://cmake.org) y [LLVM](https://github.com/llvm/llvm-project/releases) (bindgen lee los headers de whisper.cpp con libclang):
+
+```powershell
+$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+cargo build --release --bin stt-md
+```
+
+El runtime de C queda dentro del `.exe` (`.cargo/config.toml`), así que corre en un PC sin el redistribuible de Visual C++. El instalador se arma con [NSIS](https://nsis.sourceforge.io): `makensis /DVERSION=0.6.0 /DEXE=<ruta absoluta a stt-md.exe> installer\stt-md.nsi`. El workflow de GitHub Actions hace todo esto en cada push y publica el instalador al empujar un tag `v*`.
 
 ## Uso
 
@@ -648,6 +702,7 @@ Es poco código (`MeetingSummary::enforce_vocab` en `src/llm/mod.rs`), y es lo q
 
 - **El audio del sistema necesita macOS 13+ y el permiso de Grabación de pantalla** (ScreenCaptureKit). Sin alguno de los dos se graba solo el micrófono y el menú lo dice.
 - **El micrófono oye los parlantes.** Sin audífonos, la pista del micrófono trae una copia tenue de la llamada; las repeticiones exactas se descartan como eco, pero Whisper igual inventa una línea de vez en cuando sobre lo que queda.
+- **En Windows, Whisper corre en la CPU.** whisper.cpp tiene backend Vulkan, pero enlaza `vulkan-1.dll` de forma directa y la app no abriría en un PC sin drivers que lo traigan; hacerlo opcional es el siguiente paso.
 - **Sin Developer ID ni notarización.** La firma de «Apple Development» basta para tu propio Mac; para distribuirla a otros haría falta un Developer ID (US$99 al año) y notarizar.
 - **Pensada en español.** El menú, la ventana y el prompt están en español, y la nota usa encabezados en español. Las rutas del vault ya se configuran (`meetings_dir`, `daily_note`); traducir la interfaz y el esquema queda abierto.
 
@@ -658,6 +713,8 @@ Es poco código (`MeetingSummary::enforce_vocab` en `src/llm/mod.rs`), y es lo q
 - [x] Rehacer el resumen de una nota con otro modelo (`resummarize`)
 - [x] Proveedores de modelo intercambiables (`[llm]`)
 - [x] Dictado en cualquier app
+- [x] Reuniones en Windows (instalador sin firma)
+- [ ] Whisper con GPU en Windows (Vulkan)
 - [ ] Transcripción en vivo durante la reunión (VAD)
 - [ ] Interfaz y esquema de la nota en otros idiomas
 - [ ] Distribución firmada con Developer ID, notarizada y en DMG
