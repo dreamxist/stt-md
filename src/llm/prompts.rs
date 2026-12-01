@@ -54,7 +54,7 @@ fn fit_transcript(transcript: &str) -> String {
 
 /// The calendar event that was on when the recording started, as a hint.
 ///
-/// A title like "CRM Taram" tells the model what the call was and how the
+/// A title like "Revisión del CRM" tells the model what the call was and how the
 /// project is spelled, which the audio alone often doesn't. It is only a hint:
 /// people record ad hoc calls over a scheduled slot they skipped.
 fn calendar_block(calendar_title: Option<&str>) -> String {
