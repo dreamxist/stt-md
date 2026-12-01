@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows (test, build, installer)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      # bindgen reads whisper.h with the runner's LLVM: the bindings bundled
+      # with whisper-rs-sys were generated on Linux, where `long` is 64-bit.
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked --bin stt-md
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Check what the exe needs at load time
+        shell: pwsh
+        run: |
+          $deps = dumpbin /nologo /dependents target\release\stt-md.exe | Out-String
+          Write-Output $deps
+          # The C runtime is linked in (+crt-static) and whisper runs on the
+          # CPU: none of these may be required to open the app.
+          foreach ($dll in 'VCRUNTIME140', 'MSVCP140', 'vulkan-1', 'ucrtbase') {
+            if ($deps -match "(?i)$dll") { throw "stt-md.exe depends on $dll" }
+          }
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) { $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+            $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $out = "$pwd\stt-md-$version-setup.exe"
+          & $makensis /V3 "/DVERSION=$version" "/DEXE=$pwd\target\release\stt-md.exe" "/DOUTFILE=$out" installer\stt-md.nsi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Item $out | Format-List Name, Length
+          "SETUP=$out" >> $env:GITHUB_ENV
+
+      # The runner has no one signed in at a desktop, so the tray and the
+      # window may behave unlike a real PC: informative, not a gate.
+      - name: Install, open and uninstall
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $data = "$env:RUNNER_TEMP\stt-md-home"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          $env:STT_MD_HOME = $data
+          Start-Process -Wait $env:SETUP -ArgumentList '/S'
+          $exe = "$env:LOCALAPPDATA\Programs\stt-md\stt-md.exe"
+          if (-not (Test-Path $exe)) { throw "the installer did not leave $exe" }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\stt-md.lnk")) { throw "no Start menu shortcut" }
+          & $exe help | Out-String | Write-Output
+          $app = Start-Process $exe -PassThru
+          Start-Sleep -Seconds 15
+          $alive = -not $app.HasExited
+          & $exe status | Out-String | Write-Output
+          & $exe quit | Out-String | Write-Output
+          Start-Sleep -Seconds 3
+          if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force }
+          Write-Output "--- stt-md.log ---"
+          Get-Content "$data\stt-md.log" -ErrorAction SilentlyContinue
+          if (-not $alive) { throw "stt-md.exe exited within 15 s (code $($app.ExitCode))" }
+          Start-Process -Wait "$env:LOCALAPPDATA\Programs\stt-md\uninstall.exe" -ArgumentList '/S'
+          Start-Sleep -Seconds 3
+          if (Test-Path $exe) { throw "the uninstaller left $exe" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stt-md-windows-installer
+          path: stt-md-*-setup.exe
+          if-no-files-found: error
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: stt-md-*-setup.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+
+  macos:
+    name: macOS (check)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check
+        run: cargo check --all-targets --locked
