@@ -980,6 +980,7 @@ pub fn dictation_timer(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// A screen as AppKit describes it: origin at the bottom left of the
 /// primary screen, y growing upward, in points.
 #[repr(C)]
@@ -1004,6 +1005,7 @@ unsafe impl objc2::Encode for ScreenRect {
     );
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct EdgeInsets {
@@ -1019,11 +1021,14 @@ unsafe impl objc2::Encode for EdgeInsets {
     const ENCODING: objc2::Encoding = objc2::Encoding::Struct("NSEdgeInsets", &[objc2::Encoding::Double, objc2::Encoding::Double, objc2::Encoding::Double, objc2::Encoding::Double]);
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// How far under the menu bar, or the notch, the capsule hangs.
 const DICTATION_PILL_GAP: f64 = 6.0;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// How far below the top of its window the page draws the capsule.
 const DICTATION_PILL_INSET: f64 = 8.0;
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// The top left corner of the recorder's window, in tao's coordinates
 /// (origin at the top left of the primary screen, y growing downward):
 /// centred on `screen`, with the capsule just under whatever takes the

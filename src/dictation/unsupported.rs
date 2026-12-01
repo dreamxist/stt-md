@@ -61,6 +61,7 @@ impl Keystrokes for SystemKeys {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FrontApp {
     pub name: String,
     pub bundle_id: String,

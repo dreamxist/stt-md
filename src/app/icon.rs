@@ -6,6 +6,7 @@
 
 use tray_icon::{Icon, TrayIcon};
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const TRAY_PNG: &[u8] = include_bytes!("../../assets/tray.png");
 /// Pixels per side. The menubar draws the image 18 pt tall, so 36 px is sharp
 /// on a Retina screen instead of an upscaled 20 px blur.
@@ -86,6 +87,7 @@ fn stamp_red_dot(rgba: &mut [u8], size: usize) {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// The same glyph with a dot in the corner. Same size as the idle icon on
 /// purpose: a wider item (it used to carry the timer as text) is the first
 /// one macOS hides when the menubar runs out of room, and then there was no
@@ -96,6 +98,7 @@ pub fn build_recording_icon() -> Icon {
     to_icon(rgba)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn glyph_rgba() -> Vec<u8> {
     match template_rgba_from_png(TRAY_PNG, TRAY_ICON_SIZE) {
         Ok(rgba) => rgba,
@@ -110,6 +113,7 @@ fn to_icon(rgba: Vec<u8>) -> Icon {
     Icon::from_rgba(rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE).expect("valid RGBA buffer")
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// A solid dot in the bottom-right corner, cut out of the glyph with a
 /// transparent ring so it reads as a separate mark.
 fn stamp_dot(rgba: &mut [u8], size: usize) {
@@ -129,6 +133,7 @@ fn stamp_dot(rgba: &mut [u8], size: usize) {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 /// Reads the menubar glyph (dark ink on transparent) as a template image:
 /// only the alpha matters, macOS paints it for light and dark menubars.
 fn template_rgba_from_png(png_bytes: &[u8], size: u32) -> anyhow::Result<Vec<u8>> {
