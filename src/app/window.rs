@@ -1701,6 +1701,8 @@ mod tests {
     /// The roles a page defines, light or dark, with `var(--x)` followed down
     /// to the colour of the palette.
     fn tokens(page: &str, dark: bool) -> std::collections::HashMap<String, (u8, u8, u8)> {
+        // A Windows checkout may hand the page over with CRLF line endings.
+        let page = page.replace("\r\n", "\n");
         let (light, rest) = page.split_once("@media (prefers-color-scheme:dark)").unwrap();
         let rest = &rest[..rest.find("}\n}").or_else(|| rest.find("}\n")).unwrap()];
         let mut raw = std::collections::HashMap::new();
