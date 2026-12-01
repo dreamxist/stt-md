@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn long_titles_are_cut_on_a_character_boundary() {
         assert_eq!(shorten("corto", 10), "corto");
-        assert_eq!(shorten("Simulación de retornos y valorización", 12), "Simulación…");
+        assert_eq!(shorten("Conciliación anual", 12), "Conciliació…");
         assert_eq!(shorten("ñandú ñandú ñandú", 7), "ñandú…");
     }
 }

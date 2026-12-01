@@ -503,7 +503,7 @@ mod tests {
 
     #[test]
     fn keeps_speech_that_merely_shares_a_word_with_the_prompt() {
-        let text = "Vocabulario aparte, el agente tiene que validar la receta";
+        let text = "Vocabulario aparte, el agente tiene que validar el pedido";
         assert_eq!(strip_prompt_leak(text, PROMPT), Some(text.to_string()));
         assert_eq!(strip_prompt_leak("prompt de entrada", PROMPT), Some("prompt de entrada".to_string()));
     }
