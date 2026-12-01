@@ -527,7 +527,7 @@ whisper_model_filename = "ggml-large-v3-turbo.bin"
 "#,
         )
         .unwrap();
-        assert_eq!(cfg.hotkey, "ctrl+alt+cmd+r");
+        assert_eq!(cfg.hotkey, default_hotkey());
         assert_eq!(cfg.auto_stop_silence_min, 15);
         assert_eq!(cfg.keep_recordings_days, None);
         assert!(!cfg.recording_pill);
