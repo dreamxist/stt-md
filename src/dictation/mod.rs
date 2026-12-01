@@ -16,14 +16,20 @@ pub mod prompt;
 pub mod replacements;
 pub mod settings;
 
-// The parts above are plain logic and build anywhere; these talk to macOS.
-#[cfg(target_os = "macos")]
 pub mod controller;
-#[cfg(target_os = "macos")]
 pub mod engine;
-#[cfg(target_os = "macos")]
-pub mod macos;
-#[cfg(target_os = "macos")]
 pub mod polish;
-#[cfg(target_os = "macos")]
 pub mod session;
+
+// What dictation asks of the system: the key, the pasteboard, the paste
+// and the app in front. Dictation is macOS only for now; elsewhere these
+// answer that nothing is there and the app keeps the shortcut off.
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+pub mod os;
+#[cfg(not(target_os = "macos"))]
+#[path = "unsupported.rs"]
+pub mod os;
+
+/// Whether this system can dictate at all.
+pub const SUPPORTED: bool = cfg!(target_os = "macos");

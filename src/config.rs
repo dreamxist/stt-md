@@ -125,7 +125,16 @@ fn default_true() -> bool {
 }
 
 fn default_hotkey() -> String {
-    "ctrl+alt+cmd+r".to_string()
+    // The Windows key belongs to the system's own shortcuts there.
+    if cfg!(target_os = "macos") { "ctrl+alt+cmd+r" } else { "ctrl+alt+shift+r" }.to_string()
+}
+
+/// The model a new install transcribes with. On the Mac the full turbo,
+/// which Metal runs fast; elsewhere whisper runs on the CPU, and the
+/// quantized one is a third of the size and of the time for nearly the same
+/// text.
+fn default_whisper_model() -> String {
+    if cfg!(target_os = "macos") { "ggml-large-v3-turbo.bin" } else { "ggml-large-v3-turbo-q5_0.bin" }.to_string()
 }
 
 fn default_auto_stop_silence_min() -> u64 {
@@ -171,7 +180,7 @@ impl Default for Config {
             ollama_model: "qwen2.5:7b".to_string(),
             ollama_url: "http://localhost:11434".to_string(),
             whisper_language: "es".to_string(),
-            whisper_model_filename: "ggml-large-v3-turbo.bin".to_string(),
+            whisper_model_filename: default_whisper_model(),
             whisper_initial_prompt: None,
             meeting_reminder: true,
             meeting_reminder_apps: None,
@@ -274,12 +283,23 @@ impl Config {
         let model_path = self.whisper_model_path();
         if !model_path.exists() {
             anyhow::bail!(
-                "No se encontró el modelo Whisper en {}.\n\nDescárgalo con:\ncurl -L -o \"{}\" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
+                "No se encontró el modelo Whisper en {}.\n\nAbre la app para que lo descargue, o descárgalo con:\ncurl -L -o \"{}\" {}",
                 model_path.display(),
                 model_path.display(),
-                self.whisper_model_filename
+                crate::model_download::url_for(&self.whisper_model_filename)
             );
         }
+        self.validate_output()
+    }
+
+    /// The whisper model on disk, or `None` with the name to download.
+    pub fn missing_model(&self) -> Option<&str> {
+        (!self.whisper_model_path().is_file()).then_some(self.whisper_model_filename.as_str())
+    }
+
+    /// Somewhere to write the note. The app checks only this at launch: a
+    /// missing model is downloaded, not a reason not to open.
+    pub fn validate_output(&self) -> Result<()> {
         match self.output_mode {
             OutputMode::Obsidian => {
                 if !self.vault_root.is_dir() {
@@ -319,11 +339,20 @@ impl Config {
                 .with_context(|| format!("no se pudo leer {}", path.display()))?;
             let cfg: Config = toml::from_str(&text)
                 .with_context(|| format!("config inválida en {}", path.display()))?;
-            return Ok(cfg);
+            return Ok(cfg.for_this_system());
         }
         let cfg = Config::default();
         cfg.write_to(&path)?;
-        Ok(cfg)
+        Ok(cfg.for_this_system())
+    }
+
+    /// What this system cannot do is off, whatever the file says: a config
+    /// brought from a Mac keeps its dictation settings for when it goes back.
+    fn for_this_system(mut self) -> Self {
+        if !crate::dictation::SUPPORTED {
+            self.dictation.enabled = false;
+        }
+        self
     }
 
     pub fn write_to(&self, path: &Path) -> Result<()> {

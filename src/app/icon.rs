@@ -1,14 +1,89 @@
 //! The menubar glyph: `assets/tray.png`, drawn from `assets/tray.svg`.
+//!
+//! On Windows the tray has no template images, and a dark glyph disappears
+//! on the dark taskbar, so it shows the app icon in colour
+//! (`assets/tray-win.png`, the icon at 32 px) with a red dot while recording.
 
-use tray_icon::Icon;
+use tray_icon::{Icon, TrayIcon};
 
 const TRAY_PNG: &[u8] = include_bytes!("../../assets/tray.png");
 /// Pixels per side. The menubar draws the image 18 pt tall, so 36 px is sharp
 /// on a Retina screen instead of an upscaled 20 px blur.
 const TRAY_ICON_SIZE: u32 = 36;
 
+#[cfg(not(target_os = "macos"))]
+const TRAY_WIN_PNG: &[u8] = include_bytes!("../../assets/tray-win.png");
+#[cfg(not(target_os = "macos"))]
+const TRAY_WIN_SIZE: u32 = 32;
+
 pub fn build_idle_icon() -> Icon {
-    to_icon(glyph_rgba())
+    #[cfg(target_os = "macos")]
+    return to_icon(glyph_rgba());
+    #[cfg(not(target_os = "macos"))]
+    return colour_icon(false);
+}
+
+/// Puts the idle or the recording icon in the tray.
+pub fn show(tray: &TrayIcon, recording: bool) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let icon = if recording { build_recording_icon() } else { build_idle_icon() };
+        tray.set_icon_with_as_template(Some(icon), true)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    tray.set_icon(Some(colour_icon(recording)))?;
+    Ok(())
+}
+
+/// The app icon as it is, with a red dot in the corner while recording.
+#[cfg(not(target_os = "macos"))]
+fn colour_icon(recording: bool) -> Icon {
+    let size = TRAY_WIN_SIZE;
+    let mut rgba = match rgba_from_png(TRAY_WIN_PNG, size) {
+        Ok(rgba) => rgba,
+        Err(e) => {
+            eprintln!("[stt-md] failed to load the tray icon: {e:?}");
+            let mut ring = fallback_rgba();
+            ring.chunks_exact_mut(4).for_each(|px| px[..3].fill(0x7C));
+            return to_icon(ring);
+        }
+    };
+    if recording {
+        stamp_red_dot(&mut rgba, size as usize);
+    }
+    Icon::from_rgba(rgba, size, size).expect("valid RGBA buffer")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rgba_from_png(png_bytes: &[u8], size: u32) -> anyhow::Result<Vec<u8>> {
+    let decoder = png::Decoder::new(png_bytes);
+    let mut reader = decoder.read_info()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf)?;
+    anyhow::ensure!(info.width == size && info.height == size, "tray icon is {}x{}", info.width, info.height);
+    anyhow::ensure!(info.color_type == png::ColorType::Rgba && info.bit_depth == png::BitDepth::Eight, "expected 8-bit RGBA");
+    buf.truncate((size * size * 4) as usize);
+    Ok(buf)
+}
+
+/// Same place and size as the macOS dot, in red, with a white ring so it
+/// reads on any colour of taskbar.
+#[cfg(not(target_os = "macos"))]
+fn stamp_red_dot(rgba: &mut [u8], size: usize) {
+    let scale = size as f32 / 20.0;
+    let (cx, cy) = (size as f32 - 4.5 * scale, size as f32 - 4.5 * scale);
+    let (dot, ring) = (3.6 * scale, 5.0 * scale);
+    for y in 0..size {
+        for x in 0..size {
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            let px = &mut rgba[(y * size + x) * 4..][..4];
+            if d <= dot {
+                px.copy_from_slice(&[0xE5, 0x2B, 0x2B, 0xFF]);
+            } else if d <= ring {
+                px.copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+            }
+        }
+    }
 }
 
 /// The same glyph with a dot in the corner. Same size as the idle icon on
@@ -97,6 +172,16 @@ fn fallback_rgba() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn the_colour_icon_loads_and_marks_recording() {
+        let idle = rgba_from_png(TRAY_WIN_PNG, TRAY_WIN_SIZE).expect("tray-win.png loads");
+        let mut rec = idle.clone();
+        stamp_red_dot(&mut rec, TRAY_WIN_SIZE as usize);
+        assert_ne!(idle, rec);
+        assert_eq!(rec.len(), (TRAY_WIN_SIZE * TRAY_WIN_SIZE * 4) as usize);
+    }
 
     #[test]
     fn the_glyph_loads_and_has_ink() {

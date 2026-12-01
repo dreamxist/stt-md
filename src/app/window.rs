@@ -8,18 +8,15 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Local};
-use objc2::runtime::AnyObject;
-use objc2::{class, msg_send, sel};
 use serde::Serialize;
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event_loop::EventLoopWindowTarget;
-use tao::platform::macos::{WindowBuilderExtMacOS, WindowExtMacOS};
 use tao::window::{Theme, Window, WindowBuilder, WindowId};
 use wry::http::Request;
 use wry::{WebView, WebViewBuilder};
 
 use stt_md::dictation::history::{Entry as Dictation, ModelStat};
-use stt_md::dictation::macos::Permission;
+use stt_md::dictation::os::Permission;
 use stt_md::history::HistoryEntry;
 use stt_md::jobs::Job;
 use stt_md::library::{self, Recording};
@@ -105,6 +102,10 @@ pub enum UiCommand {
     DictationLlm(Preset, String),
     /// Paste the API key of the provider that cleans the dictations.
     DictationKey,
+    /// Try the whisper model's download again.
+    DownloadModel,
+    /// Open the app, or not, when the user signs in (Windows).
+    OpensAtLogin(bool),
     DictationRemoveKey,
     /// Send a sample through the cleanup and show the answer and its time.
     DictationTest,
@@ -139,6 +140,9 @@ impl UiCommand {
                 Self::DictationLlm(preset, model)
             }
             ("dictation_key", None) => Self::DictationKey,
+            ("download_model", None) => Self::DownloadModel,
+            ("login", Some("on")) => Self::OpensAtLogin(true),
+            ("login", Some("off")) => Self::OpensAtLogin(false),
             ("dictation_remove_key", None) => Self::DictationRemoveKey,
             ("dictation_test", None) => Self::DictationTest,
             ("dictation_raw_pill", Some("on")) => Self::DictationRawPill(true),
@@ -185,6 +189,8 @@ impl UiCommand {
             | Self::DictationRawPill(_) => {
                 return None;
             }
+            // About setting the app up, which the menu knows nothing of either.
+            Self::DownloadModel | Self::OpensAtLogin(_) => return None,
             Self::Show => Action::ShowWindow,
             Self::NoteFolder(i) => Action::Reveal(recent.get(i)?.note_path.clone()),
             Self::NoteRecording(i) => {
@@ -235,6 +241,27 @@ pub struct PageState {
     pub notes_dir: String,
     pub dictation: PageDictation,
     pub permissions: PagePermissions,
+    /// "macos" or "windows": what the page shows and how it words it.
+    pub platform: &'static str,
+    pub setup: PageSetup,
+    /// Whether the app opens at sign-in; `None` where the app does not
+    /// manage that itself.
+    pub opens_at_login: Option<bool>,
+}
+
+/// What is still missing for the app to do its job, for the banner on the
+/// first page.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PageSetup {
+    /// The whisper model being downloaded, as "120 de 547 MB".
+    pub downloading: Option<String>,
+    pub percent: Option<u8>,
+    /// Why the download stopped; it can be tried again.
+    pub failed: Option<String>,
+    /// The file name of the model, while it is not on disk.
+    pub model: Option<String>,
+    /// No API key for the model that writes the summaries.
+    pub needs_key: bool,
 }
 
 /// What the «Dictado» section says about how dictation is set up.
@@ -685,40 +712,6 @@ fn pointer_screen(target: &EventLoopWindowTarget<()>) -> Option<((f64, f64), (f6
     Some(((at.x, at.y), (size.width, size.height)))
 }
 
-/// Brings the app to the front. `show` usually comes from another process
-/// (the CLI, or a second copy opened from Spotlight), and since macOS 14 an
-/// app in the background is only activated through `activate`. The older
-/// call stays for the systems before it and as a second ask: it costs
-/// nothing when the first one worked.
-fn activate_app() {
-    unsafe {
-        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-        let cooperative: bool = msg_send![app, respondsToSelector: sel!(activate)];
-        if cooperative {
-            let _: () = msg_send![app, activate];
-        }
-        let _: () = msg_send![app, activateIgnoringOtherApps: true];
-    }
-}
-
-/// Paints the window behind its page. Straight to AppKit: tao 0.30 passes
-/// the 0–255 components to `NSColor` unscaled, which comes out white.
-fn paint_backdrop(window: &Window, theme: Theme) {
-    let (r, g, b) = backdrop(theme);
-    let part = |c: u8| f64::from(c) / 255.0;
-    unsafe {
-        let color: *mut AnyObject = msg_send![
-            class!(NSColor),
-            colorWithSRGBRed: part(r),
-            green: part(g),
-            blue: part(b),
-            alpha: 1.0f64
-        ];
-        let ns_window = window.ns_window() as *mut AnyObject;
-        let _: () = msg_send![ns_window, setBackgroundColor: color];
-    }
-}
-
 /// Where a pill goes: centred near the bottom of the screen the pointer is on.
 fn pill_position(target: &EventLoopWindowTarget<()>, margin: f64) -> Option<LogicalPosition<f64>> {
     let (at, screen) = pointer_screen(target)?;
@@ -752,18 +745,14 @@ impl AppWindow {
             // Shown once the page is attached and the frame is final: a
             // window ordered front while it was still being put together is
             // what came up off screen.
-            .with_visible(false)
-            // The page draws under the title bar; the sidebar leaves room
-            // for the traffic lights.
-            .with_titlebar_transparent(true)
-            .with_fullsize_content_view(true)
-            .with_title_hidden(true);
+            .with_visible(false);
+        builder = native::under_the_title_bar(builder);
         if let Some((at, screen)) = pointer_screen(target) {
             let (x, y) = centred(at, screen, size);
             builder = builder.with_position(LogicalPosition::new(x, y));
         }
         let window = builder.build(target)?;
-        paint_backdrop(&window, window.theme());
+        native::paint_backdrop(&window, backdrop(window.theme()));
         let webview = WebViewBuilder::new()
             .with_html(with_fonts(PAGE))
             // The web view would otherwise be white until the page draws,
@@ -781,7 +770,7 @@ impl AppWindow {
     /// The system changed appearance. The page follows on its own; the
     /// window behind it does not.
     pub fn set_theme(&self, theme: Theme) {
-        paint_backdrop(&self.window, theme);
+        native::paint_backdrop(&self.window, backdrop(theme));
     }
 
     /// Puts the window on screen, in front and key, and the app with it.
@@ -790,21 +779,15 @@ impl AppWindow {
         self.window.set_visible(true);
         // Also when the app does not get to be the active one: the window
         // still has to be seen.
-        unsafe {
-            let ns_window = self.window.ns_window() as *mut AnyObject;
-            let _: () = msg_send![ns_window, orderFrontRegardless];
-        }
-        activate_app();
+        native::order_front(&self.window);
+        native::activate_app();
         self.make_key();
     }
 
     /// Asks for key now: tao's `set_focus` only queues the request, so the
     /// window is not key yet when it returns.
     pub fn make_key(&self) {
-        unsafe {
-            let ns_window = self.window.ns_window() as *mut AnyObject;
-            let _: () = msg_send![ns_window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
-        }
+        native::make_key(&self.window);
     }
 
     /// Key is only granted once the app is the active one, which macOS
@@ -937,7 +920,7 @@ impl DictationPill {
         let window = builder.build(target)?;
         // The page draws the capsule's shadow; the system's would be the
         // window's rectangle.
-        window.set_has_shadow(false);
+        native::no_shadow(&window);
         let _ = window.set_ignore_cursor_events(true);
         let webview = WebViewBuilder::new()
             .with_html(with_fonts(DICTATION_PAGE))
@@ -954,18 +937,12 @@ impl DictationPill {
         if let Some(at) = dictation_pill_position() {
             self.window.set_outer_position(at);
         }
-        unsafe {
-            let ns_window = self.window.ns_window() as *mut AnyObject;
-            let _: () = msg_send![ns_window, orderFrontRegardless];
-        }
+        native::order_front(&self.window);
     }
 
     /// Off screen but alive, for the next dictation.
     pub fn hide(&self) {
-        unsafe {
-            let ns_window = self.window.ns_window() as *mut AnyObject;
-            let _: () = msg_send![ns_window, orderOut: std::ptr::null::<AnyObject>()];
-        }
+        native::order_out(&self.window);
     }
 
     /// What the dictation is doing: `stage` is "escuchando" with its
@@ -1016,6 +993,7 @@ struct ScreenRect {
 
 // SAFETY: the layout and encoding of `CGRect`, which is what `NSScreen`
 // answers `frame` and `visibleFrame` with.
+#[cfg(target_os = "macos")]
 unsafe impl objc2::Encode for ScreenRect {
     const ENCODING: objc2::Encoding = objc2::Encoding::Struct(
         "CGRect",
@@ -1036,6 +1014,7 @@ struct EdgeInsets {
 }
 
 // SAFETY: the layout and encoding of `NSEdgeInsets`.
+#[cfg(target_os = "macos")]
 unsafe impl objc2::Encode for EdgeInsets {
     const ENCODING: objc2::Encoding = objc2::Encoding::Struct("NSEdgeInsets", &[objc2::Encoding::Double, objc2::Encoding::Double, objc2::Encoding::Double, objc2::Encoding::Double]);
 }
@@ -1063,7 +1042,10 @@ fn dictation_pill_origin(screen: ScreenRect, visible: ScreenRect, safe_top: f64,
 /// Where the dictation recorder goes: top centre of the screen that has
 /// the keyboard, which is where the text is going, under its notch or
 /// menu bar. `None` when AppKit has no screen to offer.
+#[cfg(target_os = "macos")]
 fn dictation_pill_position() -> Option<LogicalPosition<f64>> {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, sel};
     // SAFETY: plain getters on `NSScreen`, on the main thread. `mainScreen`
     // is the screen of the window with the keyboard, `screens[0]` the one
     // the coordinates are measured from. `safeAreaInsets` is macOS 12; it
@@ -1088,6 +1070,12 @@ fn dictation_pill_position() -> Option<LogicalPosition<f64>> {
         let (x, y) = dictation_pill_origin(frame, visible, safe_top, primary_frame.height);
         Some(LogicalPosition::new(x, y))
     }
+}
+
+/// Dictation never runs here, so its recorder is never placed.
+#[cfg(not(target_os = "macos"))]
+fn dictation_pill_position() -> Option<LogicalPosition<f64>> {
+    None
 }
 
 /// The floating pill: timer, level and a stop button while a meeting is
@@ -1127,7 +1115,7 @@ impl Pill {
             builder = builder.with_position(at);
         }
         let window = builder.build(target)?;
-        paint_backdrop(&window, window.theme());
+        native::paint_backdrop(&window, backdrop(window.theme()));
         let webview = WebViewBuilder::new()
             .with_html(with_fonts(PILL_PAGE))
             .with_transparent(true)
@@ -1141,10 +1129,7 @@ impl Pill {
     /// Ordered front without activating: the app in front stays in front.
     /// Not tao's `set_visible`, which makes the window key.
     fn order_front(&self) {
-        unsafe {
-            let ns_window = self.window.ns_window() as *mut AnyObject;
-            let _: () = msg_send![ns_window, orderFrontRegardless];
-        }
+        native::order_front(&self.window);
     }
 
     /// Back on screen, on the display the pointer is on now.
@@ -1158,10 +1143,7 @@ impl Pill {
     /// Off screen but alive: building the web view again for every
     /// dictation would cost more than the dictation's own start.
     pub fn hide(&self) {
-        unsafe {
-            let ns_window = self.window.ns_window() as *mut AnyObject;
-            let _: () = msg_send![ns_window, orderOut: std::ptr::null::<AnyObject>()];
-        }
+        native::order_out(&self.window);
     }
 
     pub fn id(&self) -> WindowId {
@@ -1171,7 +1153,7 @@ impl Pill {
     /// The system changed appearance. The page follows on its own; the
     /// window behind it does not.
     pub fn set_theme(&self, theme: Theme) {
-        paint_backdrop(&self.window, theme);
+        native::paint_backdrop(&self.window, backdrop(theme));
     }
 
     pub fn drag(&self) {
@@ -1185,6 +1167,113 @@ impl Pill {
     pub fn level(&self, level: f32) {
         push_level(&self.webview, level);
     }
+}
+
+/// What tao leaves out, asked of the system directly.
+#[cfg(target_os = "macos")]
+mod native {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, sel};
+    use tao::platform::macos::{WindowBuilderExtMacOS, WindowExtMacOS};
+    use tao::window::{Window, WindowBuilder};
+
+    /// The page draws under the title bar; the sidebar leaves room for the
+    /// traffic lights.
+    pub fn under_the_title_bar(builder: WindowBuilder) -> WindowBuilder {
+        builder.with_titlebar_transparent(true).with_fullsize_content_view(true).with_title_hidden(true)
+    }
+
+    /// Brings the app to the front. `show` usually comes from another
+    /// process (the CLI, or a second copy opened from Spotlight), and since
+    /// macOS 14 an app in the background is only activated through
+    /// `activate`. The older call stays for the systems before it and as a
+    /// second ask: it costs nothing when the first one worked.
+    pub fn activate_app() {
+        unsafe {
+            let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let cooperative: bool = msg_send![app, respondsToSelector: sel!(activate)];
+            if cooperative {
+                let _: () = msg_send![app, activate];
+            }
+            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+        }
+    }
+
+    /// Paints the window behind its page. Straight to AppKit: tao 0.30
+    /// passes the 0–255 components to `NSColor` unscaled, which comes out
+    /// white.
+    pub fn paint_backdrop(window: &Window, (r, g, b): (u8, u8, u8)) {
+        let part = |c: u8| f64::from(c) / 255.0;
+        unsafe {
+            let color: *mut AnyObject = msg_send![
+                class!(NSColor),
+                colorWithSRGBRed: part(r),
+                green: part(g),
+                blue: part(b),
+                alpha: 1.0f64
+            ];
+            let ns_window = window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, setBackgroundColor: color];
+        }
+    }
+
+    /// On screen without activating: the app in front stays in front. Not
+    /// tao's `set_visible`, which makes the window key.
+    pub fn order_front(window: &Window) {
+        unsafe {
+            let ns_window = window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, orderFrontRegardless];
+        }
+    }
+
+    pub fn order_out(window: &Window) {
+        unsafe {
+            let ns_window = window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, orderOut: std::ptr::null::<AnyObject>()];
+        }
+    }
+
+    pub fn make_key(window: &Window) {
+        unsafe {
+            let ns_window = window.ns_window() as *mut AnyObject;
+            let _: () = msg_send![ns_window, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        }
+    }
+
+    pub fn no_shadow(window: &Window) {
+        window.set_has_shadow(false);
+    }
+}
+
+/// Elsewhere tao's own calls are enough: the window keeps the system's
+/// title bar, and showing it is showing it.
+#[cfg(not(target_os = "macos"))]
+mod native {
+    use tao::window::{Window, WindowBuilder};
+
+    pub fn under_the_title_bar(builder: WindowBuilder) -> WindowBuilder {
+        builder
+    }
+
+    pub fn activate_app() {}
+
+    pub fn paint_backdrop(window: &Window, (r, g, b): (u8, u8, u8)) {
+        window.set_background_color(Some((r, g, b, 255)));
+    }
+
+    pub fn order_front(window: &Window) {
+        window.set_visible(true);
+    }
+
+    pub fn order_out(window: &Window) {
+        window.set_visible(false);
+    }
+
+    pub fn make_key(window: &Window) {
+        window.set_focus();
+    }
+
+    pub fn no_shadow(_window: &Window) {}
 }
 
 #[cfg(test)]
@@ -1258,6 +1347,9 @@ mod tests {
                 },
             },
             permissions: PagePermissions { mic: "ok", accessibility: "falta", input: "sin_pedir" },
+            platform: "macos",
+            setup: PageSetup { downloading: Some("12 de 547 MB".to_string()), percent: Some(2), ..PageSetup::default() },
+            opens_at_login: None,
         }
     }
 
@@ -1370,7 +1462,7 @@ mod tests {
         let mut expected = vec![
             "version", "recording", "timer", "source", "hotkey", "mode", "video_supported", "processing",
             "failed", "summary", "spend", "has_key", "key_provider", "recordings", "level", "pill", "keep_days",
-            "notes_dir", "dictation", "permissions",
+            "notes_dir", "dictation", "permissions", "platform", "setup", "opens_at_login",
         ];
         expected.sort_unstable();
         let mut sorted = keys.clone();
@@ -1792,6 +1884,10 @@ mod tests {
         assert_eq!(UiCommand::parse("note:3"), Some(UiCommand::OpenNote(3)));
         assert_eq!(UiCommand::parse("retry:0"), Some(UiCommand::Retry(0)));
         assert_eq!(UiCommand::parse("close"), Some(UiCommand::Close));
+        assert_eq!(UiCommand::parse("download_model"), Some(UiCommand::DownloadModel));
+        assert_eq!(UiCommand::parse("login:on"), Some(UiCommand::OpensAtLogin(true)));
+        assert_eq!(UiCommand::parse("login:off"), Some(UiCommand::OpensAtLogin(false)));
+        assert_eq!(UiCommand::parse("login:maybe"), None);
     }
 
     #[test]
@@ -1808,7 +1904,7 @@ mod tests {
     fn the_page_answers_with_words_the_parser_knows() {
         for word in [
             "ready", "toggle", "notes_folder", "config", "log", "recordings", "key", "remove_key", "close",
-            "quit", "drag", "dictation_key", "dictation_remove_key", "dictation_test",
+            "quit", "drag", "dictation_key", "dictation_remove_key", "dictation_test", "download_model",
             "note:", "note_folder:", "note_recording:", "recording:", "recording_note:", "retry:",
         ] {
             // Sent from a script, or named by the button that sends it.

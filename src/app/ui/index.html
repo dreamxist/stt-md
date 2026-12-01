@@ -86,6 +86,13 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
 #fuente{font:400 11px var(--mono);color:var(--texto3);min-height:16px}
 #aviso{flex:none;display:flex;align-items:center;gap:8px;padding:10px 24px;border-top:1px solid var(--linea);font-size:12px;color:var(--texto2)}
 #aviso .punto{width:6px;height:6px;border-radius:50%;background:var(--punto);animation:pulso 1.4s ease-in-out infinite}
+#accion:disabled{opacity:.35}
+/* What a first launch still has to do: the model, the key. */
+#preparar{flex:none;margin:16px 24px 0;border:1px solid var(--linea);border-radius:10px;overflow:hidden}
+.progreso{width:160px;height:6px;flex:none;border-radius:3px;background:var(--realce);overflow:hidden}
+.progreso i{display:block;height:100%;width:0;background:var(--texto);transition:width .3s var(--ease)}
+/* Windows keeps its own title bar above the page. */
+.windows nav .barra{height:14px}
 
 /* Notas */
 #notas .partes{flex:1;min-height:0;display:flex}
@@ -162,19 +169,23 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
   <button class="tab" data-tab="grabaciones"><svg viewBox="0 0 16 16"><path d="M2.5 8h1M5.5 5v6M8 3v10M10.5 5.5v5M13 7.5v1"/></svg>Grabaciones<span class="cuenta" id="n-fallidas"></span></button>
   <button class="tab" data-tab="resumen"><svg viewBox="0 0 16 16"><path d="M2.5 13.5h11M4.5 11V8M8 11V4M11.5 11V6.5"/></svg>Resumen y gasto</button>
   <button class="tab" data-tab="config"><svg viewBox="0 0 16 16"><path d="M2.5 5h6M11.5 5h2M2.5 11h2M7.5 11h6"/><circle cx="10" cy="5" r="1.5"/><circle cx="6" cy="11" r="1.5"/></svg>Configuración</button>
-  <button class="tab" data-tab="dictado"><svg viewBox="0 0 16 16"><rect x="6" y="2" width="4" height="7.5" rx="2"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2"/></svg>Dictado<span class="cuenta" id="n-dictados"></span></button>
+  <button class="tab" data-tab="dictado" id="tab-dictado"><svg viewBox="0 0 16 16"><rect x="6" y="2" width="4" height="7.5" rx="2"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2"/></svg>Dictado<span class="cuenta" id="n-dictados"></span></button>
   <div class="pie"><span class="punto"></span><span id="pie-estado">Listo</span><span class="ver" id="ver"></span></div>
 </nav>
 
 <main>
 <section id="inicio">
   <div class="cabecera arrastre"><h2>Inicio</h2></div>
+  <div id="preparar" hidden>
+    <div class="fila" id="prep-modelo"><div class="que"><b id="prep-modelo-titulo"></b><span id="prep-modelo-estado"></span></div><div class="progreso" id="prep-progreso"><i id="prep-barra"></i></div><button class="boton" data-send="download_model" id="prep-reintentar" hidden>Reintentar</button></div>
+    <div class="fila" id="prep-key"><div class="que"><b id="prep-key-titulo"></b><span>Sin ella cada nota queda con la transcripción, sin resumen</span></div><button class="boton" data-send="key">Configurar…</button></div>
+  </div>
   <div class="centro">
     <h3 id="titulo">Listo para grabar</h3>
     <div id="reloj">00:00</div>
     <div id="onda" aria-hidden="true"></div>
     <button id="accion"><span class="forma"></span><span id="accion-texto">Empezar reunión</span></button>
-    <div class="chips" role="group" aria-label="Qué se graba">
+    <div class="chips" role="group" aria-label="Qué se graba" id="chips-modo">
       <button id="modo-audio" aria-pressed="true">Solo audio</button>
       <button id="modo-video" aria-pressed="false">Audio + pantalla</button>
     </div>
@@ -244,7 +255,7 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
     <div class="grupo">
       <h4>Grabación</h4>
       <div class="filas">
-        <div class="fila"><div class="que"><b>Qué se graba</b><span>Se elige antes de empezar una reunión</span></div>
+        <div class="fila" id="fila-modo"><div class="que"><b>Qué se graba</b><span>Se elige antes de empezar una reunión</span></div>
           <div class="chips"><button id="cfg-audio">Solo audio</button><button id="cfg-video">Audio + pantalla</button></div></div>
         <div class="fila"><div class="que"><b>Atajo global</b><span>Se cambia en el archivo de configuración</span></div><div class="atajo" id="cfg-atajo"></div></div>
         <div class="fila"><div class="que"><b>Píldora flotante</b><span>Mientras se graba con la ventana cerrada</span></div><span class="valor" id="cfg-pill"></span></div>
@@ -256,7 +267,14 @@ kbd{display:inline-flex;align-items:center;justify-content:center;min-width:22px
         <div class="fila"><div class="que"><b data-key-titulo>API key</b><span id="cfg-key-estado"></span></div><button class="boton" data-send="key" data-key></button><button class="boton peligro" data-send="remove_key" data-remove-key>Quitar</button></div>
       </div>
     </div>
-    <div class="grupo">
+    <div class="grupo" id="g-login" hidden>
+      <h4>Windows</h4>
+      <div class="filas">
+        <div class="fila"><div class="que"><b>Abrir al iniciar sesión</b><span>stt-md queda en la bandeja, listo para grabar</span></div>
+          <div class="chips"><button id="login-si">Sí</button><button id="login-no">No</button></div></div>
+      </div>
+    </div>
+    <div class="grupo" id="g-permisos">
       <h4>Permisos de macOS</h4>
       <div class="filas">
         <div class="fila"><div class="que"><b>Micrófono</b><span>Para grabar las reuniones y para dictar</span></div><span class="valor" id="perm-mic"></span><button class="boton" data-send="permission:mic">Abrir Ajustes</button></div>
@@ -340,6 +358,12 @@ show('inicio');
 
 for (const b of document.querySelectorAll('[data-send]')) b.onclick = () => send(b.dataset.send);
 $('accion').onclick = () => send('toggle');
+$('login-si').onclick = () => send('login:on');
+$('login-no').onclick = () => send('login:off');
+// Known before the first state arrives, for the labels drawn ahead of it.
+const WINDOWS = navigator.userAgent.includes('Windows');
+const FINDER = WINDOWS ? 'el Explorador' : 'Finder';
+const STORE = WINDOWS ? 'el Administrador de credenciales' : 'el Llavero';
 for (const [id, mode] of [['modo-audio', 'audio'], ['modo-video', 'audio_video'], ['cfg-audio', 'audio'], ['cfg-video', 'audio_video']]) {
   $(id).onclick = () => send('mode:' + mode);
 }
@@ -349,7 +373,7 @@ document.addEventListener('mousedown', (e) => {
   if (e.button === 0 && e.target.closest('.arrastre') && !e.target.closest('button,input')) send('drag');
 });
 document.addEventListener('keydown', (e) => {
-  if (!e.metaKey) return;
+  if (!(WINDOWS ? e.ctrlKey : e.metaKey)) return;
   const key = e.key.toLowerCase();
   if (key === 'w') { e.preventDefault(); send('close'); }
   if (key === 'q') { e.preventDefault(); send('quit'); }
@@ -466,7 +490,7 @@ function drawRecordings(recordings) {
     const nota = fila.appendChild(el('button', 'boton', 'Abrir la nota'));
     nota.disabled = !r.note;
     nota.onclick = () => send('recording_note:' + i);
-    const finder = fila.appendChild(el('button', 'boton', 'Mostrar en Finder'));
+    const finder = fila.appendChild(el('button', 'boton', 'Mostrar en ' + FINDER));
     finder.onclick = () => send('recording:' + i);
     return fila;
   }));
@@ -626,7 +650,7 @@ function drawDictationModel(m) {
 
   $('llm-key-fila').hidden = !m.takes_key;
   $('llm-key-titulo').textContent = 'API key de ' + m.provider;
-  $('llm-key-estado').textContent = m.has_key ? 'Guardada en el Llavero' : 'Sin configurar: los dictados se pegan sin pulir';
+  $('llm-key-estado').textContent = m.has_key ? 'Guardada en ' + STORE : 'Sin configurar: los dictados se pegan sin pulir';
   $('llm-key').textContent = m.has_key ? 'Cambiar…' : 'Pegar…';
   $('llm-key-quitar').hidden = !m.has_key;
 
@@ -748,13 +772,42 @@ window.sttRender = (s) => {
   $('gasto').textContent = s.spend;
   // One key, the chosen provider's: it can be pasted or removed, nothing else.
   for (const b of document.querySelectorAll('[data-key-titulo]')) b.textContent = 'API key de ' + (s.key_provider || 'Gemini');
-  for (const id of ['key-estado', 'cfg-key-estado']) $(id).textContent = s.has_key ? 'Guardada en el Llavero' : 'Sin configurar';
+  for (const id of ['key-estado', 'cfg-key-estado']) $(id).textContent = s.has_key ? 'Guardada en ' + STORE : 'Sin configurar';
   for (const b of document.querySelectorAll('[data-key]')) b.textContent = s.has_key ? 'Cambiar…' : 'Configurar…';
   for (const b of document.querySelectorAll('[data-remove-key]')) b.hidden = !s.has_key;
   $('cfg-notas').textContent = s.notes_dir || '';
   $('cfg-pill').textContent = s.pill ? 'Activada' : 'Desactivada';
   drawDictationSettings(s.dictation);
   for (const [id, grant] of Object.entries(s.permissions)) $('perm-' + id).textContent = GRANTS[grant] || grant;
+
+  // What only the Mac has: dictation, its permissions, the screen video.
+  const mac = s.platform === 'macos';
+  document.body.classList.toggle('windows', s.platform === 'windows');
+  $('tab-dictado').hidden = !mac;
+  $('g-permisos').hidden = !mac;
+  $('chips-modo').hidden = !mac;
+  $('fila-modo').hidden = !mac;
+  if (!mac && current === 'dictado') show('inicio');
+  $('g-login').hidden = s.opens_at_login === null;
+  $('login-si').setAttribute('aria-pressed', String(s.opens_at_login === true));
+  $('login-no').setAttribute('aria-pressed', String(s.opens_at_login === false));
+
+  // A first launch: the model on its way, the key still to paste.
+  const st = s.setup;
+  const fetching = !!(st.downloading || st.failed || st.model);
+  $('preparar').hidden = !fetching && !st.needs_key;
+  $('prep-modelo').hidden = !fetching;
+  $('prep-modelo-titulo').textContent = st.failed
+    ? 'No se pudo descargar el modelo de transcripción'
+    : 'Descargando el modelo de transcripción';
+  $('prep-modelo-estado').textContent = st.failed
+    || (st.downloading ? st.downloading + ' · se descarga una sola vez' : 'Por empezar');
+  $('prep-barra').style.width = (st.percent || 0) + '%';
+  $('prep-progreso').hidden = !!st.failed;
+  $('prep-reintentar').hidden = !st.failed;
+  $('prep-key').hidden = !st.needs_key;
+  $('prep-key-titulo').textContent = 'Falta la API key de ' + (s.key_provider || 'Gemini');
+  $('accion').disabled = !s.recording && !!st.model;
 };
 
 send('ready');

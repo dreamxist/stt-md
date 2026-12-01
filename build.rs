@@ -1,5 +1,10 @@
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        windows_resources();
+        return;
+    }
+    if target_os != "macos" {
         return;
     }
 
@@ -24,3 +29,23 @@ fn main() {
         );
     }
 }
+
+/// The icon Explorer, the taskbar and the Start menu show for the .exe, and
+/// the version its Properties tab lists.
+#[cfg(windows)]
+fn windows_resources() {
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("assets/icon.ico")
+        .set("ProductName", "stt-md")
+        .set("FileDescription", "stt-md: reuniones a notas en Markdown")
+        .set("LegalCopyright", "MIT");
+    if let Err(e) = res.compile() {
+        // Without it the app still works, with the generic icon.
+        println!("cargo:warning=could not embed the Windows icon: {e}");
+    }
+}
+
+/// Built for Windows from another system: no resource compiler to ask.
+#[cfg(not(windows))]
+fn windows_resources() {}

@@ -119,14 +119,16 @@ impl AppMenu {
     /// The whole menu, top to bottom. "Sin procesar" only exists while there
     /// is something to retry.
     fn root(&self) -> anyhow::Result<Menu> {
-        let mut items: Vec<&dyn IsMenuItem> = vec![
-            &self.status,
-            &self.toggle,
-            &self.capture,
+        let mut items: Vec<&dyn IsMenuItem> = vec![&self.status, &self.toggle];
+        // Only macOS records the screen; elsewhere there is nothing to pick.
+        if cfg!(target_os = "macos") {
+            items.push(&self.capture);
+        }
+        items.extend_from_slice(&[
             &self.separators[0],
             &self.last_note,
             &self.recent,
-        ];
+        ]);
         if !self.failed_items.is_empty() {
             items.push(&self.failed);
         }
@@ -148,7 +150,7 @@ impl AppMenu {
             .with_menu(Box::new(self.root()?))
             .with_icon(icon::build_idle_icon())
             .with_tooltip("stt-md")
-            .with_icon_as_template(true)
+            .with_icon_as_template(cfg!(target_os = "macos"))
             .build()?)
     }
 
@@ -270,8 +272,27 @@ fn shorten(text: &str, max_chars: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
-/// "ctrl+alt+cmd+r" → "⌃⌥⌘R", the way macOS writes shortcuts.
+/// "ctrl+alt+cmd+r" → "⌃⌥⌘R", the way macOS writes shortcuts; on Windows
+/// "Ctrl+Alt+Shift+R", the way Windows does.
 pub fn pretty_hotkey(hotkey: &str) -> String {
+    if cfg!(target_os = "macos") { mac_hotkey(hotkey) } else { windows_hotkey(hotkey) }
+}
+
+fn windows_hotkey(hotkey: &str) -> String {
+    hotkey
+        .split('+')
+        .map(|token| match token.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "cmdorctrl" | "commandorcontrol" => "Ctrl".to_string(),
+            "alt" | "option" => "Alt".to_string(),
+            "shift" => "Shift".to_string(),
+            "cmd" | "command" | "super" | "meta" => "Win".to_string(),
+            key => key.strip_prefix("key").unwrap_or(key).to_ascii_uppercase(),
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn mac_hotkey(hotkey: &str) -> String {
     hotkey
         .split('+')
         .map(|token| match token.trim().to_ascii_lowercase().as_str() {
@@ -290,9 +311,15 @@ mod tests {
 
     #[test]
     fn hotkeys_read_like_macos_writes_them() {
-        assert_eq!(pretty_hotkey("ctrl+alt+cmd+r"), "⌃⌥⌘R");
-        assert_eq!(pretty_hotkey("Cmd+Shift+KeyM"), "⌘⇧M");
-        assert_eq!(pretty_hotkey("cmd+F9"), "⌘F9");
+        assert_eq!(mac_hotkey("ctrl+alt+cmd+r"), "⌃⌥⌘R");
+        assert_eq!(mac_hotkey("Cmd+Shift+KeyM"), "⌘⇧M");
+        assert_eq!(mac_hotkey("cmd+F9"), "⌘F9");
+    }
+
+    #[test]
+    fn hotkeys_read_like_windows_writes_them() {
+        assert_eq!(windows_hotkey("ctrl+alt+shift+r"), "Ctrl+Alt+Shift+R");
+        assert_eq!(windows_hotkey("CmdOrCtrl+KeyM"), "Ctrl+M");
     }
 
     #[test]

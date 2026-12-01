@@ -10,7 +10,7 @@ pub fn app_support_dir() -> PathBuf {
         return PathBuf::from(home);
     }
     dirs::data_dir()
-        .expect("HOME data_dir resolves on macOS")
+        .expect("the data folder (Application Support, %APPDATA%) resolves")
         .join("stt-md")
 }
 
@@ -39,6 +39,11 @@ pub fn queue_dir() -> PathBuf {
 
 pub fn log_file() -> PathBuf {
     app_support_dir().join("stt-md.log")
+}
+
+/// What `--selftest` printed, on Windows: the file to send back when it fails.
+pub fn selftest_log() -> PathBuf {
+    app_support_dir().join("selftest.log")
 }
 
 pub fn history_file() -> PathBuf {

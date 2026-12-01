@@ -64,7 +64,11 @@ pub fn set_start_hint(hint: String) {
 fn start_hint() -> String {
     let hint = START_HINT.lock();
     if hint.is_empty() {
-        "Click en STT en la menubar → Empezar reunión.".to_string()
+        if cfg!(target_os = "macos") {
+            "Click en STT en la menubar → Empezar reunión.".to_string()
+        } else {
+            "Click en el ícono de stt-md en la bandeja → Empezar reunión.".to_string()
+        }
     } else {
         hint.clone()
     }
@@ -167,7 +171,22 @@ pub fn recording_stopped_for_silence(minutes: u64) {
 pub fn system_audio_unavailable() {
     notify(
         "Grabando solo el micrófono",
-        "No se pudo capturar el audio del sistema: revisa el permiso de Grabación de pantalla para stt-md en Ajustes del Sistema → Privacidad.",
+        if cfg!(target_os = "macos") {
+            "No se pudo capturar el audio del sistema: revisa el permiso de Grabación de pantalla para stt-md en Ajustes del Sistema → Privacidad."
+        } else {
+            "No se pudo capturar el audio del sistema: revisa que haya una salida de audio activa (parlantes o audífonos) y vuelve a grabar."
+        },
+    );
+}
+
+pub fn model_ready() {
+    notify("stt-md está listo", &format!("El modelo de transcripción ya se descargó. {}", start_hint()));
+}
+
+pub fn model_not_ready() {
+    notify(
+        "Todavía no se puede grabar",
+        "Falta terminar de descargar el modelo de transcripción; la ventana de stt-md muestra cuánto queda.",
     );
 }
 

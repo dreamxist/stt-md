@@ -1,17 +1,27 @@
+//! The start and stop sounds. macOS only: elsewhere the app records in
+//! silence, and the tray icon is what says it is recording.
+
+#[cfg(target_os = "macos")]
 use std::process::Command;
+#[cfg(target_os = "macos")]
 use std::thread;
 
+#[cfg(target_os = "macos")]
 const START: &str = "/System/Library/Sounds/Tink.aiff";
+#[cfg(target_os = "macos")]
 const STOP: &str = "/System/Library/Sounds/Pop.aiff";
 
 pub fn play_start() {
+    #[cfg(target_os = "macos")]
     play_async(START);
 }
 
 pub fn play_stop() {
+    #[cfg(target_os = "macos")]
     play_async(STOP);
 }
 
+#[cfg(target_os = "macos")]
 fn play_async(path: &'static str) {
     thread::spawn(move || {
         let _ = Command::new("afplay").arg(path).status();
@@ -102,4 +112,15 @@ pub mod dictation {
     pub fn play_stop() {
         let _ = player().send((STOP, None));
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub mod dictation {
+    use std::time::Instant;
+
+    pub fn prepare() {}
+
+    pub fn play_start(_key_at: Instant) {}
+
+    pub fn play_stop() {}
 }

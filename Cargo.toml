@@ -2,11 +2,11 @@
 name = "stt-md"
 version = "0.5.0"
 edition = "2024"
-description = "Lightweight macOS menubar app: mic → whisper → Ollama summary → Obsidian vault"
+description = "Lightweight menubar / tray app: mic + system audio → whisper → LLM summary → Markdown notes"
 license = "MIT"
 repository = "https://github.com/dreamxist/stt-md"
 readme = "README.md"
-keywords = ["macos", "menubar", "whisper", "transcription", "obsidian"]
+keywords = ["macos", "windows", "whisper", "transcription", "obsidian"]
 categories = ["multimedia::audio"]
 publish = false
 
@@ -32,8 +32,7 @@ tray-icon = "0.19"
 png = "0.17"
 cpal = "0.15"
 hound = "3.5"
-screencapturekit = { version = "1.5", features = ["macos_15_0"] }
-whisper-rs = { version = "0.16", features = ["metal"] }
+whisper-rs = "0.16"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
 parking_lot = "0.12"
@@ -48,15 +47,39 @@ toml = "0.8"
 # edit config.toml without dropping its comments and without new code to build.
 toml_edit = "=0.20.2"
 anyhow = "1"
+global-hotkey = "0.10"
+wry = { version = "0.53", features = ["transparent"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "1.5", features = ["macos_15_0"] }
+# Metal only on the Mac. On Windows whisper runs on the CPU: the Vulkan
+# backend links vulkan-1.dll at load time, and a machine without a Vulkan
+# driver would not even open the app.
+whisper-rs = { version = "0.16", features = ["metal"] }
+libc = "0.2.189"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSDate", "NSError", "NSPredicate", "NSProcessInfo", "NSString", "NSURL"] }
 block2 = "0.6"
 objc2-event-kit = { version = "0.3", default-features = false, features = ["std", "block2", "EKEventStore", "EKEvent", "EKCalendar", "EKCalendarItem", "EKObject", "EKParticipant", "EKTypes"] }
-libc = "0.2.189"
-global-hotkey = "0.10"
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVAsset", "AVAssetExportSession", "AVAssetTrack", "AVComposition", "AVCompositionTrack", "AVMediaFormat", "AVAssetTrackSegment", "objc2-core-media"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "CMTime", "CMTimeRange", "CMBase"] }
-wry = { version = "0.53", features = ["transparent"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

@@ -24,6 +24,7 @@ pub fn new_last_audio() -> LastAudio {
 
 pub struct SystemAudioCapture {
     stream: SCStream,
+    pub sample_rate: u32,
 }
 
 unsafe impl Send for SystemAudioCapture {}
@@ -99,7 +100,7 @@ impl SystemAudioCapture {
             .start_capture()
             .context("no se pudo iniciar SCStream (permiso denegado o macOS <13)")?;
 
-        Ok(Self { stream })
+        Ok(Self { stream, sample_rate: SYSTEM_AUDIO_SAMPLE_RATE })
     }
 }
 

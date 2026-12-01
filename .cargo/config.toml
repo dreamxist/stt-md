@@ -1,0 +1,5 @@
+# The C runtime goes inside the .exe, so the app does not depend on the
+# Visual C++ Redistributable being installed. cc and cmake read this too and
+# build whisper.cpp with /MT to match.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

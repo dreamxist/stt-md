@@ -12,7 +12,7 @@ use chrono::{DateTime, Local};
 use super::clipboard::{self, Inserted, Keystrokes};
 use super::engine::EngineCache;
 use super::history::{self, Entry, Store};
-use super::macos::{self, FrontApp, SystemKeys, SystemPasteboard};
+use super::os::{self as macos, FrontApp, SystemKeys, SystemPasteboard};
 use super::prompt::{self, AppContext};
 use super::session::{Captured, Pending, Session, Whisper};
 use super::settings::ModeConfig;

@@ -1,6 +1,12 @@
 pub mod mic;
+#[cfg(target_os = "macos")]
 pub mod screen_video;
+#[cfg(target_os = "macos")]
 pub mod system_audio;
+#[cfg(not(target_os = "macos"))]
+#[path = "system_audio_wasapi.rs"]
+pub mod system_audio;
+#[cfg(target_os = "macos")]
 pub mod video_mux;
 pub mod wav_writer;
 
@@ -16,10 +22,29 @@ use std::time::{Duration, Instant};
 
 use crate::paths;
 use mic::MicCapture;
+#[cfg(target_os = "macos")]
 use screen_video::ScreenVideoCapture;
-use system_audio::{
-    new_last_audio, LastAudio, SystemAudioCapture, SYSTEM_AUDIO_CHANNELS, SYSTEM_AUDIO_SAMPLE_RATE,
-};
+use system_audio::{new_last_audio, LastAudio, SystemAudioCapture, SYSTEM_AUDIO_CHANNELS};
+
+/// The screen recording exists on macOS 15 and later only. Elsewhere a
+/// session never has one, and asking for it says so.
+#[cfg(not(target_os = "macos"))]
+struct ScreenVideoCapture;
+
+#[cfg(not(target_os = "macos"))]
+impl ScreenVideoCapture {
+    fn start(_path: &std::path::Path) -> Result<Self> {
+        Err(anyhow!("grabar la pantalla solo funciona en macOS"))
+    }
+
+    fn path(&self) -> &std::path::Path {
+        std::path::Path::new("")
+    }
+
+    fn stop(self) -> Result<PathBuf> {
+        Err(anyhow!("grabar la pantalla solo funciona en macOS"))
+    }
+}
 
 /// How long the tap may hand us nothing but digital silence *while something is
 /// playing* before we call it broken and restart it. With audio on the output
@@ -129,10 +154,17 @@ impl CaptureMode {
 }
 
 /// SCRecordingOutput, which writes the mp4, exists from macOS 15 on.
+#[cfg(target_os = "macos")]
 pub fn video_supported() -> bool {
     macos_major_version().is_some_and(|v| v >= 15)
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn video_supported() -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
 fn macos_major_version() -> Option<u32> {
     let mut buf = [0u8; 32];
     let mut len = buf.len();
@@ -173,6 +205,9 @@ pub struct RecordingOutput {
 struct SystemTap {
     capture: Option<SystemAudioCapture>,
     tx: Sender<Vec<f32>>,
+    /// The rate the track is written at, kept for the silence a restart
+    /// writes. The tap opened again on the same output keeps it.
+    sample_rate: u32,
     last_audio: LastAudio,
     restarts: u32,
     backoff: RestartBackoff,
@@ -252,12 +287,12 @@ impl RecordingSession {
 
         let mic = MicCapture::start(mic_tx)?;
         let sys_last_audio = new_last_audio();
+        let capture = SystemAudioCapture::start(sys_tx.clone(), sys_last_audio.clone())?;
+        let sys_rate = capture.sample_rate;
         let system = SystemTap {
-            capture: Some(SystemAudioCapture::start(
-                sys_tx.clone(),
-                sys_last_audio.clone(),
-            )?),
+            capture: Some(capture),
             tx: sys_tx,
+            sample_rate: sys_rate,
             last_audio: sys_last_audio,
             restarts: 0,
             backoff: RestartBackoff::default(),
@@ -279,7 +314,7 @@ impl RecordingSession {
         )?;
         let sys_wav = WavSink::spawn(
             sys_rx,
-            SYSTEM_AUDIO_SAMPLE_RATE,
+            sys_rate,
             SYSTEM_AUDIO_CHANNELS,
             sys_path,
             last_voice.clone(),
@@ -389,7 +424,7 @@ impl RecordingSession {
             tap.tx.clone(),
             tap.last_audio.clone(),
         )?);
-        let gap = (started.elapsed().as_secs_f64() * SYSTEM_AUDIO_SAMPLE_RATE as f64) as usize
+        let gap = (started.elapsed().as_secs_f64() * tap.sample_rate as f64) as usize
             * SYSTEM_AUDIO_CHANNELS as usize;
         let _ = tap.tx.send(vec![0.0; gap]);
         Ok(tap.restarts)
@@ -459,6 +494,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn this_mac_reports_a_macos_version() {
         assert!(macos_major_version().is_some_and(|v| v >= 11));
     }

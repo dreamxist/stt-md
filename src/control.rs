@@ -4,9 +4,16 @@
 //! next to the config and the menubar instance does the rest. That is what
 //! lets Raycast, Shortcuts, a Stream Deck or a shell alias start a recording
 //! without reaching for the menubar.
+//!
+//! Windows has no Unix sockets in the standard library, so there the app
+//! listens on a port of 127.0.0.1 picked by the system and writes it to the
+//! same file; the client reads it back and connects.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
+#[cfg(not(unix))]
+use std::net::{TcpListener as Listener, TcpStream as Stream};
 use std::path::Path;
 use std::time::Duration;
 
@@ -89,9 +96,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// connection's own thread and should only pass the request along. The caller
 /// holds the single-instance lock, so a socket file already there is a leftover.
 pub fn serve(path: &Path, on_request: impl Fn(Request) + Send + Sync + 'static) -> Result<()> {
-    let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("no se pudo abrir el socket {}", path.display()))?;
+    let listener = bind(path)?;
     let on_request = Arc::new(on_request);
     std::thread::Builder::new().name("control".into()).spawn(move || {
         // One thread per connection: a `status` must not wait behind a
@@ -108,7 +113,35 @@ pub fn serve(path: &Path, on_request: impl Fn(Request) + Send + Sync + 'static) 
     Ok(())
 }
 
-fn answer(stream: UnixStream, on_request: &dyn Fn(Request)) -> Result<()> {
+#[cfg(unix)]
+fn bind(path: &Path) -> Result<Listener> {
+    let _ = std::fs::remove_file(path);
+    Listener::bind(path).with_context(|| format!("no se pudo abrir el socket {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn bind(path: &Path) -> Result<Listener> {
+    let listener = Listener::bind(("127.0.0.1", 0)).context("no se pudo abrir el puerto de control")?;
+    let port = listener.local_addr()?.port();
+    std::fs::write(path, port.to_string()).with_context(|| format!("no se pudo escribir {}", path.display()))?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+fn connect(path: &Path) -> Result<Stream> {
+    Stream::connect(path).context("stt-md no está abierto")
+}
+
+#[cfg(not(unix))]
+fn connect(path: &Path) -> Result<Stream> {
+    let port: u16 = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .context("stt-md no está abierto")?;
+    Stream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).context("stt-md no está abierto")
+}
+
+fn answer(stream: Stream, on_request: &dyn Fn(Request)) -> Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
@@ -127,7 +160,7 @@ fn answer(stream: UnixStream, on_request: &dyn Fn(Request)) -> Result<()> {
 
 /// Sends `command` to the running app and returns its one-line answer.
 pub fn send(path: &Path, command: Command) -> Result<String> {
-    let mut stream = UnixStream::connect(path).context("stt-md no está abierto")?;
+    let mut stream = connect(path)?;
     stream.set_read_timeout(Some(REPLY_TIMEOUT + Duration::from_secs(2)))?;
     writeln!(stream, "{}", command.word())?;
     let mut reply = String::new();

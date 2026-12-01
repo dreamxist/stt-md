@@ -1,9 +1,13 @@
+// No console window behind the app when it is opened from the Start menu;
+// a command line run borrows the terminal's (see `main`).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use stt_md::dictation::controller::{Controller as Dictation, Event as DictationEvent, Outcome, Stage as DictationStage};
 use stt_md::dictation::hotkey::{Command as DictationKey, TriggerKey};
-use stt_md::dictation::macos::{self as dictation_os, Hotkey};
+use stt_md::dictation::os::{self as dictation_os, Hotkey};
 use stt_md::{
     activity::KeepAwake, api_key, app_state, calendar_reminder, config, control, dictation, history, jobs,
-    logging, meeting_detector, notifications, paths, pipeline, recording, sounds, usage,
+    logging, meeting_detector, model_download, notifications, paths, pipeline, recording, sounds, usage,
 };
 
 mod app {
@@ -25,6 +29,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use parking_lot::{Mutex, RwLock};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+#[cfg(target_os = "macos")]
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS};
 use tao::window::{Theme, WindowId};
 use tray_icon::menu::{MenuEvent, MenuId};
@@ -34,7 +39,7 @@ use app::icon;
 use app::menu::{pretty_hotkey, Action, AppMenu, RECENT_NOTES};
 use app::window::{
     dictation_timer, dictations_json, seconds_es, AppWindow, DictationPill, DICTATION_PILL_LEAVE, Library, PageDictation, PageDictationLlm, PageFailed, PageModelStat,
-    PagePermissions, PagePreset, PageState, PageTest, Pill, UiCommand,
+    PagePermissions, PagePreset, PageSetup, PageState, PageTest, Pill, UiCommand,
 };
 use app_state::AppState;
 use config::{Config, OutputMode};
@@ -85,8 +90,22 @@ stt-md --selftest [s] [--video]
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if !args.is_empty() {
+        stt_md::windows::attach_parent_console();
+    }
     match args.first().map(String::as_str) {
         Some("--selftest") => {
+            // On Windows the run also lands in a file, which is what someone
+            // who is not at the terminal can send back.
+            #[cfg(windows)]
+            if logging::redirect_to_file(&paths::selftest_log()) {
+                println!(
+                    "\n=== stt-md {} --selftest {} ===",
+                    env!("CARGO_PKG_VERSION"),
+                    Local::now().format("%Y-%m-%d %H:%M:%S")
+                );
+            }
             let seconds = args
                 .iter()
                 .skip(1)
@@ -98,9 +117,17 @@ fn main() {
                 CaptureMode::Audio
             };
             match selftest(seconds, mode) {
-                Ok(()) => println!("[selftest] ✓ todo el camino funciona"),
+                Ok(()) => {
+                    println!("[selftest] ✓ todo el camino funciona");
+                    #[cfg(windows)]
+                    println!("[selftest] registro: {}", paths::selftest_log().display());
+                    logging::drain();
+                }
                 Err(e) => {
                     eprintln!("[selftest] ✗ falló: {e:#}");
+                    #[cfg(windows)]
+                    eprintln!("[selftest] registro: {}", paths::selftest_log().display());
+                    logging::drain();
                     std::process::exit(1);
                 }
             }
@@ -166,12 +193,35 @@ fn main() {
 /// actually holds the grants.
 fn selftest(seconds: u64, mode: CaptureMode) -> anyhow::Result<()> {
     let cfg = Config::load_or_init()?;
+    println!(
+        "[selftest] stt-md {} en {} {}; datos en {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        paths::app_support_dir().display()
+    );
+    if let Some(name) = cfg.missing_model() {
+        println!("[selftest] falta el modelo {name}; descargándolo");
+        let mut shown = None;
+        model_download::download(name, &cfg.whisper_model_path(), |p| {
+            let step = p.percent().map(|pct| pct / 10);
+            if step != shown {
+                shown = step;
+                println!("[selftest] modelo: {}", p.text());
+            }
+        })?;
+    }
     cfg.validate()?;
 
     let (mut session, used_system) = RecordingSession::start_with_fallback()?;
+    let why_not = if cfg!(target_os = "macos") {
+        "NO (falta el permiso de Grabación de pantalla)"
+    } else {
+        "NO (no se pudo abrir la salida de audio; mira el registro)"
+    };
     println!(
         "[selftest] grabando {seconds}s — audio del sistema: {}",
-        if used_system { "sí" } else { "NO (falta el permiso de Grabación de pantalla)" }
+        if used_system { "sí" } else { why_not }
     );
     if mode.records_video() {
         let path = session.start_video()?;
@@ -296,7 +346,7 @@ fn configure_key(backend: &Backend) {
     match result {
         Ok(()) => api_key::show_message(
             "stt-md",
-            &format!("Listo: la key de {label} funciona y quedó guardada en el Llavero."),
+            &format!("Listo: la key de {label} funciona y quedó guardada en {}.", api_key::STORE),
         ),
         Err(e) => api_key::show_message("stt-md", &format!("No se guardó la key: {e:#}")),
     }
@@ -372,6 +422,7 @@ fn test_dictation_model(cfg: &Config, backend: &Backend, instructions: Option<&s
     }
 }
 
+#[cfg(target_os = "macos")]
 fn show_fatal_alert(msg: &str) {
     let script = format!(
         "display alert \"stt-md no pudo iniciar\" message \"{}\" as critical",
@@ -380,10 +431,66 @@ fn show_fatal_alert(msg: &str) {
     let _ = Command::new("osascript").args(["-e", &script]).status();
 }
 
+#[cfg(windows)]
+fn show_fatal_alert(msg: &str) {
+    stt_md::windows::message_box(
+        "stt-md no pudo iniciar",
+        &format!("{msg}\n\nEl registro está en {}", paths::log_file().display()),
+        true,
+    );
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn show_fatal_alert(_msg: &str) {}
+
+/// Opens a file, a folder or a link with whatever the system has for it.
+#[cfg(target_os = "macos")]
+fn launch(target: &std::ffi::OsStr) -> bool {
+    Command::new("open").arg(target).status().is_ok_and(|s| s.success())
+}
+
+/// Explorer opens folders itself and hands files and links to their app.
+/// Its exit code says nothing, so only failing to start it counts.
+#[cfg(windows)]
+fn launch(target: &std::ffi::OsStr) -> bool {
+    stt_md::windows::hidden("explorer.exe").arg(target).spawn().is_ok()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn launch(target: &std::ffi::OsStr) -> bool {
+    Command::new("xdg-open").arg(target).status().is_ok_and(|s| s.success())
+}
+
 fn open(target: &Path) {
-    if let Err(e) = Command::new("open").arg(target).status() {
-        eprintln!("[stt-md] could not open {}: {e}", target.display());
+    if !launch(target.as_os_str()) {
+        eprintln!("[stt-md] could not open {}", target.display());
     }
+}
+
+/// Shows a file selected in its folder: Finder, or Explorer.
+fn reveal(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg("-R").arg(path).status();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Explorer wants the comma glued to the quoted path, which the usual
+        // quoting of arguments would not leave alone.
+        let _ = stt_md::windows::hidden("explorer.exe").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    open(path.parent().unwrap_or(path));
+}
+
+/// Opens the config in a text editor, whatever claims `.toml` or not.
+fn edit_config_file() {
+    let path = Config::config_path();
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg("-t").arg(&path).status();
+    #[cfg(windows)]
+    let _ = Command::new("notepad.exe").arg(&path).spawn();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    open(&path);
 }
 
 /// Opens a note where it is meant to be read: in Obsidian when it lives in a
@@ -391,12 +498,22 @@ fn open(target: &Path) {
 fn open_note(path: &Path, cfg: &Config) {
     if cfg.output_mode == OutputMode::Obsidian && path.starts_with(&cfg.vault_root) {
         let url = format!("obsidian://open?path={}", percent_encode(&path.to_string_lossy()));
-        if Command::new("open").arg(&url).status().is_ok_and(|s| s.success()) {
+        if launch(std::ffi::OsStr::new(&url)) {
             return;
         }
     }
     open(path);
 }
+
+/// Shows the app in the Dock and Cmd-Tab while its window is open, and only
+/// in the menubar otherwise. Elsewhere the window has its own taskbar entry.
+#[cfg(target_os = "macos")]
+fn show_in_dock(target: &EventLoopWindowTarget<()>, shown: bool) {
+    target.set_activation_policy_at_runtime(if shown { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn show_in_dock(_target: &EventLoopWindowTarget<()>, _shown: bool) {}
 
 fn percent_encode(s: &str) -> String {
     s.bytes()
@@ -462,6 +579,13 @@ struct ActiveRecording {
     video: bool,
     silence_notified: bool,
     remote_missing_notified: bool,
+}
+
+/// The whisper model while it is being fetched, or why it could not be.
+#[derive(Debug, Clone, PartialEq)]
+enum ModelFetch {
+    Downloading(model_download::Progress),
+    Failed(String),
 }
 
 /// The job the worker is on, as the menubar shows it.
@@ -585,6 +709,8 @@ struct App {
     recordings_text: String,
     /// Set by the first `quit`, which the loop's last event would repeat.
     has_quit: bool,
+    /// `None` once the whisper model is on disk.
+    model_fetch: Arc<Mutex<Option<ModelFetch>>>,
 
     last_redraw: Instant,
     last_config_check: Instant,
@@ -598,7 +724,9 @@ fn run() -> anyhow::Result<()> {
         OutputMode::Obsidian => println!("[stt-md] mode: obsidian → {}", cfg.vault_root.display()),
         OutputMode::Simple => println!("[stt-md] mode: simple   → {}", cfg.output_dir.display()),
     }
-    cfg.validate()?;
+    // The model is not checked here: a missing one is downloaded with the
+    // window open, instead of the app refusing to start.
+    cfg.validate_output()?;
     // Held for the life of the process: the event loop below never returns.
     let Some(_instance_lock) = claim_single_instance()? else {
         // Opening the app while it runs is a request to see it.
@@ -628,13 +756,17 @@ fn run() -> anyhow::Result<()> {
     });
     // Accessory = sin ícono en el Dock ni en Cmd-Tab; solo vive en la menubar.
     // tao fuerza Regular por defecto, pisando el LSUIElement del Info.plist.
+    #[cfg(target_os = "macos")]
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    #[cfg(not(target_os = "macos"))]
+    let _ = &mut event_loop;
 
     // The shortcut has to be registered from the main thread, with the event
     // loop already created.
     let (hotkey_manager, hotkey_label) = register_hotkey(&cfg.hotkey);
     notifications::set_start_hint(match &hotkey_label {
-        Some(keys) => format!("Pulsa {keys} o usa el menú STT para grabar."),
+        Some(keys) if cfg!(target_os = "macos") => format!("Pulsa {keys} o usa el menú STT para grabar."),
+        Some(keys) => format!("Pulsa {keys} o usa el ícono de stt-md en la bandeja para grabar."),
         None => String::new(),
     });
 
@@ -786,6 +918,7 @@ fn run() -> anyhow::Result<()> {
         key_provider: String::new(),
         recordings_text: String::new(),
         has_quit: false,
+        model_fetch: Arc::new(Mutex::new(None)),
         last_redraw: Instant::now() - REDRAW,
         last_config_check: Instant::now(),
         last_spend_refresh: Instant::now(),
@@ -808,6 +941,15 @@ fn run() -> anyhow::Result<()> {
     app.refresh_recent();
     app.refresh_recordings_item();
     app.resume_queue();
+    // A first launch has things to finish before the first meeting, and a
+    // tray icon alone does not say so.
+    let model_missing = app.config().missing_model().is_some();
+    if model_missing {
+        app.download_model();
+    }
+    if model_missing || app.needs_key() && !cfg!(target_os = "macos") {
+        app.open_window = true;
+    }
 
     event_loop.run(move |event, target, control_flow| {
         match event {
@@ -1321,15 +1463,10 @@ impl App {
             Action::Toggle => self.toggle(),
             Action::SetCaptureMode(mode) => self.set_capture_mode(mode),
             Action::OpenNote(path) => open_note(&path, &cfg),
-            Action::Reveal(path) => {
-                let _ = Command::new("open").arg("-R").arg(path).status();
-            }
+            Action::Reveal(path) => reveal(&path),
             Action::Retry(job) => self.retry(job),
             Action::ShowNotesFolder => open(cfg.notes_root()),
-            Action::EditConfig => {
-                // `-t`: the default text editor, whatever claims .toml.
-                let _ = Command::new("open").arg("-t").arg(Config::config_path()).status();
-            }
+            Action::EditConfig => edit_config_file(),
             Action::OpenLog => open(&paths::log_file()),
             Action::ShowRecordings => open(&paths::recordings_dir()),
             Action::ConfigureKey => {
@@ -1344,7 +1481,7 @@ impl App {
             Action::RemoveKey => {
                 let name = key_backend(&cfg).and_then(|b| b.key_name().map(str::to_string));
                 match api_key::delete_key(name.as_deref().unwrap_or_default()) {
-                    Ok(()) => api_key::show_message("stt-md", "Listo: la API key se borró del Llavero."),
+                    Ok(()) => api_key::show_message("stt-md", &format!("Listo: la API key se borró de {}.", api_key::STORE)),
                     Err(e) => api_key::show_message("stt-md", &format!("No se pudo borrar: {e:#}")),
                 }
                 self.refresh_summary_items();
@@ -1369,6 +1506,16 @@ impl App {
             }
             UiCommand::DictationLlm(preset, model) => self.set_dictation_llm(preset, &model),
             UiCommand::DictationRawPill(on) => self.set_dictation_flag("show_raw_in_pill", on),
+            UiCommand::DownloadModel => self.download_model(),
+            UiCommand::OpensAtLogin(on) => {
+                #[cfg(windows)]
+                if let Err(e) = stt_md::windows::set_opens_at_login(on) {
+                    eprintln!("[stt-md] could not change opening at sign-in: {e:#}");
+                    api_key::show_message("stt-md", &format!("No se pudo cambiar: {e:#}"));
+                }
+                #[cfg(not(windows))]
+                let _ = on;
+            }
             UiCommand::DictationKey => {
                 let tx = self.key_tx.clone();
                 let proxy = self.proxy.clone();
@@ -1383,7 +1530,7 @@ impl App {
             UiCommand::DictationRemoveKey => {
                 if let Some(name) = self.dictation_backend.as_ref().and_then(Backend::key_name) {
                     match api_key::delete_key(name) {
-                        Ok(()) => api_key::show_message("stt-md", "Listo: la API key se borró del Llavero."),
+                        Ok(()) => api_key::show_message("stt-md", &format!("Listo: la API key se borró de {}.", api_key::STORE)),
                         Err(e) => api_key::show_message("stt-md", &format!("No se pudo borrar: {e:#}")),
                     }
                 }
@@ -1478,7 +1625,7 @@ impl App {
         // Regular first: a window made by an accessory app opens behind
         // whatever is in front and has no Dock icon or Cmd-Tab entry to find
         // it by.
-        target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
+        show_in_dock(target, true);
         let opening = self.window.is_none();
         if opening {
             let (tx, proxy) = (self.ui_tx.clone(), self.proxy.clone());
@@ -1490,7 +1637,7 @@ impl App {
                 Ok(window) => self.window = Some(window),
                 Err(e) => {
                     eprintln!("[stt-md] could not open the window: {e:#}");
-                    target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
+                    show_in_dock(target, false);
                     return;
                 }
             }
@@ -1528,7 +1675,7 @@ impl App {
     fn hide_window(&mut self, target: &EventLoopWindowTarget<()>) {
         if let Some(window) = self.window.take() {
             window.save_size();
-            target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
+            show_in_dock(target, false);
         }
     }
 
@@ -1615,6 +1762,15 @@ impl App {
     }
 
     fn start_recording(&mut self, mode: CaptureMode) {
+        // Without the model the meeting could be recorded and never become a
+        // note; the window shows how far the download is.
+        if let Some(name) = self.config().missing_model() {
+            println!("[stt-md] not recording: the model {name} is not downloaded yet");
+            notifications::model_not_ready();
+            self.download_model();
+            self.open_window = true;
+            return;
+        }
         let (mut session, used_system) = match RecordingSession::start_with_fallback() {
             Ok(started) => started,
             Err(e) => {
@@ -1867,10 +2023,15 @@ impl App {
             return;
         }
         self.cfg_mtime = mtime;
-        match Config::load_or_init().and_then(|cfg| cfg.validate().map(|()| cfg)) {
+        match Config::load_or_init().and_then(|cfg| cfg.validate_output().map(|()| cfg)) {
             Ok(cfg) => {
                 println!("[stt-md] config reloaded");
+                let model_missing = cfg.missing_model().is_some();
                 *self.cfg.write() = Arc::new(cfg);
+                // Another model named in the file is fetched like the first.
+                if model_missing {
+                    self.download_model();
+                }
                 self.refresh_summary_items();
                 // The notes folder may be another one now.
                 self.reload_library();
@@ -1963,7 +2124,13 @@ impl App {
             }
             None => {
                 self.menu.toggle.set_text("Empezar reunión");
-                processing.unwrap_or_else(|| match &self.hotkey_label {
+                let fetch = self.model_fetch.lock().clone();
+                let setup = match fetch {
+                    Some(ModelFetch::Downloading(p)) => Some(format!("Descargando el modelo: {}", p.text())),
+                    Some(ModelFetch::Failed(_)) => Some("No se pudo descargar el modelo".to_string()),
+                    None => None,
+                };
+                setup.or(processing).unwrap_or_else(|| match &self.hotkey_label {
                     Some(keys) => format!("Listo para grabar · {keys}"),
                     None => "Listo para grabar".to_string(),
                 })
@@ -1979,12 +2146,7 @@ impl App {
         let recording = self.recording.is_some();
         if let Some(tray) = self.tray.as_ref() {
             if recording != self.recording_icon {
-                let icon = if recording {
-                    icon::build_recording_icon()
-                } else {
-                    icon::build_idle_icon()
-                };
-                if let Err(e) = tray.set_icon_with_as_template(Some(icon), true) {
+                if let Err(e) = icon::show(tray, recording) {
                     eprintln!("[stt-md] failed to swap the tray icon: {e:?}");
                 }
                 self.recording_icon = recording;
@@ -2033,7 +2195,81 @@ impl App {
                 accessibility: dictation_os::Permission::Accessibility.state().word(),
                 input: dictation_os::Permission::InputMonitoring.state().word(),
             },
+            platform: if cfg!(target_os = "macos") { "macos" } else { std::env::consts::OS },
+            setup: self.page_setup(&cfg),
+            #[cfg(windows)]
+            opens_at_login: Some(stt_md::windows::opens_at_login()),
+            #[cfg(not(windows))]
+            opens_at_login: None,
         }
+    }
+
+    fn page_setup(&self, cfg: &Config) -> PageSetup {
+        let fetch = self.model_fetch.lock().clone();
+        PageSetup {
+            downloading: match &fetch {
+                Some(ModelFetch::Downloading(p)) => Some(p.text()),
+                _ => None,
+            },
+            percent: match &fetch {
+                Some(ModelFetch::Downloading(p)) => p.percent(),
+                _ => None,
+            },
+            failed: match fetch {
+                Some(ModelFetch::Failed(e)) => Some(e),
+                _ => None,
+            },
+            model: cfg.missing_model().map(str::to_string),
+            needs_key: self.needs_key(),
+        }
+    }
+
+    /// No key for the model the summaries are asked of. On the Mac a summary
+    /// can fall back to Ollama, so a missing key there only matters when
+    /// the config names a model that takes one.
+    fn needs_key(&self) -> bool {
+        !self.has_key
+            && !self.key_provider.is_empty()
+            && (!cfg!(target_os = "macos") || self.config().llm.is_some())
+    }
+
+    /// Fetches the whisper model the config names, on a thread of its own,
+    /// unless it is on disk or already on its way.
+    fn download_model(&mut self) {
+        let cfg = self.config();
+        let Some(name) = cfg.missing_model().map(str::to_string) else {
+            return;
+        };
+        {
+            let mut fetch = self.model_fetch.lock();
+            if matches!(*fetch, Some(ModelFetch::Downloading(_))) {
+                return;
+            }
+            *fetch = Some(ModelFetch::Downloading(model_download::Progress::default()));
+        }
+        let (state, proxy, dest) = (self.model_fetch.clone(), self.proxy.clone(), cfg.whisper_model_path());
+        let spawned = thread::Builder::new().name("model-download".into()).spawn(move || {
+            let result = model_download::download(&name, &dest, |progress| {
+                *state.lock() = Some(ModelFetch::Downloading(progress));
+                let _ = proxy.send_event(());
+            });
+            match result {
+                Ok(()) => {
+                    *state.lock() = None;
+                    notifications::model_ready();
+                }
+                Err(e) => {
+                    let error = format!("{e:#}");
+                    eprintln!("[stt-md] model download failed: {error}");
+                    *state.lock() = Some(ModelFetch::Failed(error));
+                }
+            }
+            let _ = proxy.send_event(());
+        });
+        if let Err(e) = spawned {
+            *self.model_fetch.lock() = Some(ModelFetch::Failed(e.to_string()));
+        }
+        self.last_redraw = Instant::now() - REDRAW;
     }
 
     /// Reads OpenRouter's public list of models on another thread, unless

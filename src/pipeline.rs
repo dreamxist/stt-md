@@ -293,6 +293,7 @@ pub fn process(
 /// Gives the screen recording the meeting's sound. Skipped when the file was
 /// already placed or already has it (a retried job), and never fatal: a
 /// silent video is still worth linking, the WAVs keep the audio.
+#[cfg(target_os = "macos")]
 fn add_meeting_audio(video: &Path, mic: &[f32], sys: Option<&[f32]>, offset_ms: u64) {
     if !video.exists() || crate::recording::video_mux::has_audio(video) {
         return;
@@ -309,6 +310,11 @@ fn add_meeting_audio(video: &Path, mic: &[f32], sys: Option<&[f32]>, offset_ms: 
         Err(e) => eprintln!("[stt-md] video stays silent: {e:#}"),
     }
 }
+
+/// Videos are only recorded on macOS; a queue entry carried over from a Mac
+/// is not, so there is nothing to give a soundtrack to.
+#[cfg(not(target_os = "macos"))]
+fn add_meeting_audio(_video: &Path, _mic: &[f32], _sys: Option<&[f32]>, _offset_ms: u64) {}
 
 /// A video that can't be moved must not cost the note: the meeting is still
 /// written, without the embed, and the file stays where it was recorded.
