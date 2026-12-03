@@ -55,6 +55,12 @@ pub struct Config {
     #[serde(default)]
     pub daily_template: Option<String>,
 
+    /// Obsidian mode: commit each meeting note and its daily link in the
+    /// vault's git repository and push them, as the iPhone app does. Off by
+    /// default: not every vault is a git repo with a remote.
+    #[serde(default)]
+    pub vault_git: bool,
+
     /// Preferred summarizer, tried before `ollama_model`, e.g.
     /// "gemini-3.8-flash". Its API key is read from `GEMINI_API_KEY` or the
     /// login Keychain, never from this file. `None` summarizes locally only.
@@ -176,6 +182,7 @@ impl Default for Config {
             daily_note: default_daily_note(),
             areas_dir: None,
             daily_template: None,
+            vault_git: false,
             summary_model: None,
             ollama_model: "qwen2.5:7b".to_string(),
             ollama_url: "http://localhost:11434".to_string(),
