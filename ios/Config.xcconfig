@@ -1,0 +1,17 @@
+// The bundle id and the signing team are each developer's own: put yours in
+// Local.xcconfig (not in git), e.g.
+//   APP_BUNDLE_ID = com.example.sttmd
+//   DEVELOPMENT_TEAM = ABCDE12345
+APP_BUNDLE_ID = dev.stt-md.ios
+
+// What the app starts with before anything is typed into Ajustes. Yours go in
+// Local.xcconfig too, like the Mac app's config.toml: on your machine, not in
+// the repository. Never a token: that one is pasted on the phone and lives in
+// its Keychain.
+//   VAULT_REPOSITORY = you/your-vault
+//   VAULT_MEETINGS_DIR = journey/{year}/{month}/meetings
+//   VAULT_AREAS_DIR = areas
+VAULT_REPOSITORY =
+VAULT_MEETINGS_DIR = 2-calendar/{year}/{month}/meetings
+VAULT_AREAS_DIR =
+#include? "Local.xcconfig"

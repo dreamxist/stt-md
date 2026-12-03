@@ -1,0 +1,5 @@
+Local.xcconfig
+build/
+xcuserdata/
+*.xcuserstate
+*.xcodeproj/
