@@ -87,6 +87,10 @@ pub fn daily_not_updated(err: &str) {
     notify("La nota se guardó, pero no se pudo enlazar en el daily", err);
 }
 
+pub fn vault_not_pushed(err: &str) {
+    notify("La nota se guardó, pero no se subió al repositorio del vault", err);
+}
+
 pub fn meeting_skipped(reason: &str) {
     notify("No se creó nota", &format!("No había nada que transcribir: {reason}"));
 }

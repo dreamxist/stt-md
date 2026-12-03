@@ -1920,6 +1920,9 @@ impl App {
                 if let Some(err) = &meeting.daily_error {
                     notifications::daily_not_updated(err);
                 }
+                if let Some(err) = &meeting.git_error {
+                    notifications::vault_not_pushed(err);
+                }
                 self.refresh_recent();
                 self.refresh_spend_item();
             }

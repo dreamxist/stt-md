@@ -57,6 +57,9 @@ fn main() -> Result<()> {
     if let Some(e) = &meeting.daily_error {
         println!("daily:    NOT updated — {e}");
     }
+    if let Some(e) = &meeting.git_error {
+        println!("git:      NOT pushed — {e}");
+    }
     println!("\n✓ E2E test complete in {:.0}s", t0.elapsed().as_secs_f32());
     Ok(())
 }
