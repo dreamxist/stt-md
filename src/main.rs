@@ -8,6 +8,7 @@ use stt_md::dictation::os::{self as dictation_os, Hotkey};
 use stt_md::{
     activity::KeepAwake, api_key, app_state, calendar_reminder, config, control, dictation, history, jobs,
     logging, meeting_detector, model_download, notifications, paths, pipeline, recording, sounds, usage,
+    vault,
 };
 
 mod app {
@@ -18,6 +19,7 @@ mod app {
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -67,6 +69,9 @@ const TICK_METER: Duration = Duration::from_millis(100);
 const KEY_WAIT: Duration = Duration::from_secs(2);
 const CONFIG_CHECK: Duration = Duration::from_secs(2);
 const SPEND_REFRESH: Duration = Duration::from_secs(60);
+/// How often the vault is swept for what the iPhone app needs: the tag index
+/// it reads and the daily links for the meetings it uploads.
+const VAULT_SYNC: Duration = Duration::from_secs(10 * 60);
 /// How long a dictation waits before it shows its pill and plays its sound.
 /// The key that starts it is also half of every ⌘ shortcut typed with that
 /// hand, and those are over, and cancelled, well inside this.
@@ -83,6 +88,7 @@ stt-md status          estado de la app abierta, en JSON
 stt-md quit            cierra la app abierta; lo que esté grabando queda en cola
 stt-md show            abre la ventana de la app abierta, o la trae al frente
 stt-md start --video   empieza grabando audio + pantalla (--audio: solo audio)
+stt-md sync-vault       publica los tags del vault para el iPhone y enlaza sus reuniones en el daily
 stt-md import-superwhisper <settings.json>
                        trae el vocabulario y los reemplazos de Superwhisper a config.toml
 stt-md --selftest [s] [--video]
@@ -133,6 +139,12 @@ fn main() {
             }
         }
         Some("help" | "--help" | "-h") => println!("{USAGE}"),
+        Some("sync-vault") if args.len() == 1 => {
+            if let Err(e) = sync_vault_once() {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+        }
         Some("import-superwhisper") => match args.get(1).map(Path::new) {
             Some(path) if args.len() == 2 => {
                 if let Err(e) = import_superwhisper(path) {
@@ -260,6 +272,30 @@ fn selftest(seconds: u64, mode: CaptureMode) -> anyhow::Result<()> {
         println!("[selftest] {}", stage.label());
     })?;
     println!("[selftest] nota escrita: {}", meeting.note_path.display());
+    Ok(())
+}
+
+/// One pass of the vault sync the app runs every [`VAULT_SYNC`].
+fn sync_vault_once() -> anyhow::Result<()> {
+    let cfg = Config::load_or_init()?;
+    anyhow::ensure!(
+        cfg.output_mode == OutputMode::Obsidian,
+        "sync-vault necesita output_mode = \"obsidian\" en {}",
+        Config::config_path().display()
+    );
+    cfg.validate_output()?;
+    let report = vault::phone::sync_vault(&cfg)?;
+    println!("vault:  {}", cfg.vault_root.display());
+    println!(
+        "índice: {} tags en {} ({})",
+        report.tags,
+        vault::phone::VOCABULARY_INDEX,
+        if report.index_written { "escrito" } else { "sin cambios" }
+    );
+    println!("enlazadas en su daily: {}", report.linked.len());
+    for meeting in &report.linked {
+        println!("  {} — {}", meeting.started_at.format("%Y-%m-%d %H:%M"), meeting.stem);
+    }
     Ok(())
 }
 
@@ -715,6 +751,9 @@ struct App {
     last_redraw: Instant,
     last_config_check: Instant,
     last_spend_refresh: Instant,
+    /// `None` until the first sweep, which runs at launch.
+    last_vault_sync: Option<Instant>,
+    vault_syncing: Arc<AtomicBool>,
 }
 
 fn run() -> anyhow::Result<()> {
@@ -922,6 +961,8 @@ fn run() -> anyhow::Result<()> {
         last_redraw: Instant::now() - REDRAW,
         last_config_check: Instant::now(),
         last_spend_refresh: Instant::now(),
+        last_vault_sync: None,
+        vault_syncing: Arc::new(AtomicBool::new(false)),
     };
     app.dictation_key = app
         .dictation_hotkey
@@ -1161,6 +1202,7 @@ impl App {
             self.last_spend_refresh = Instant::now();
             self.refresh_spend_item();
         }
+        self.sync_vault_if_due();
         if self.last_redraw.elapsed() >= REDRAW {
             self.redraw();
         }
@@ -2270,6 +2312,34 @@ impl App {
             *self.model_fetch.lock() = Some(ModelFetch::Failed(e.to_string()));
         }
         self.last_redraw = Instant::now() - REDRAW;
+    }
+
+    /// Sweeps the vault for the iPhone app on another thread, at launch and
+    /// every [`VAULT_SYNC`] after, never two at once.
+    fn sync_vault_if_due(&mut self) {
+        let cfg = self.config();
+        if cfg.output_mode != OutputMode::Obsidian
+            || self.last_vault_sync.is_some_and(|at| at.elapsed() < VAULT_SYNC)
+            || self.vault_syncing.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.last_vault_sync = Some(Instant::now());
+        let busy = self.vault_syncing.clone();
+        thread::spawn(move || {
+            match vault::phone::sync_vault(&cfg) {
+                Ok(report) => {
+                    if report.index_written {
+                        println!("[stt-md] published {} tags to {}", report.tags, vault::phone::VOCABULARY_INDEX);
+                    }
+                    for meeting in &report.linked {
+                        println!("[stt-md] linked iPhone meeting {} in its daily", meeting.stem);
+                    }
+                }
+                Err(e) => eprintln!("[stt-md] vault sync failed: {e:#}"),
+            }
+            busy.store(false, Ordering::Release);
+        });
     }
 
     /// Reads OpenRouter's public list of models on another thread, unless
