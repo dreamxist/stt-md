@@ -247,6 +247,12 @@ daily_note = "2-calendar/{year}/{month}/{date}.md"
 # Opcional: si la daily no existe, se crea desde esta plantilla (acepta
 # {{date:YYYY-MM-DD}} y {{date:dddd}}) en vez de un esqueleto mínimo.
 # daily_template = "_templates/daily.md"
+
+# Opcional: si el vault es un repo git con remoto, cada reunión se commitea
+# (la nota y su daily, nada más) y se pushea, como hace la app del iPhone.
+# Si el remoto avanzó, rebasea una vez y vuelve a pushear; si igual falla,
+# el commit queda local y llega una notificación.
+# vault_git = true
 ```
 
 El vault se escanea cada vez que se detiene una grabación. Las etiquetas y enlaces que el modelo invente (los que no están en el vault) se descartan: el vault manda y la respuesta del modelo se trata como entrada no confiable.
