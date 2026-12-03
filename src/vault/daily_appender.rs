@@ -2,16 +2,83 @@ use anyhow::Result;
 use chrono::{DateTime, Local};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use super::meeting_writer::day_name_es;
 
 const AGENT_LOG_HEADER: &str = "## 🤖 Agent Log";
+
+/// A daily is read, changed and written back. The job queue links the Mac's
+/// meetings and the vault sync links the phone's, on different threads, and
+/// two of them on the same daily at once would lose one link.
+static DAILY_WRITE: Mutex<()> = Mutex::new(());
 
 /// Appends a meeting link line into the daily note's `## 🤖 Agent Log` section.
 /// `daily_note_rel` is the vault-relative path of the daily (already expanded
 /// from the config pattern). Creates the daily file (with minimal frontmatter)
 /// if it doesn't exist; adds the Agent Log section if missing.
 pub fn append_meeting_link(
+    vault_root: &Path,
+    daily_note_rel: &str,
+    daily_template: Option<&str>,
+    meeting_started_at: DateTime<Local>,
+    meeting_title: &str,
+    meeting_stem: &str,
+    duration_min: i64,
+) -> Result<PathBuf> {
+    let _guard = DAILY_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    write_link(
+        vault_root,
+        daily_note_rel,
+        daily_template,
+        meeting_started_at,
+        meeting_title,
+        meeting_stem,
+        duration_min,
+    )
+}
+
+/// Like [`append_meeting_link`], unless the daily already links to
+/// `meeting_stem`, by any alias or path. Returns the daily only when it was
+/// written.
+pub fn append_meeting_link_once(
+    vault_root: &Path,
+    daily_note_rel: &str,
+    daily_template: Option<&str>,
+    meeting_started_at: DateTime<Local>,
+    meeting_title: &str,
+    meeting_stem: &str,
+    duration_min: i64,
+) -> Result<Option<PathBuf>> {
+    let _guard = DAILY_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = fs::read_to_string(vault_root.join(daily_note_rel)).unwrap_or_default();
+    if links_to(&existing, meeting_stem) {
+        return Ok(None);
+    }
+    write_link(
+        vault_root,
+        daily_note_rel,
+        daily_template,
+        meeting_started_at,
+        meeting_title,
+        meeting_stem,
+        duration_min,
+    )
+    .map(Some)
+}
+
+/// Whether `content` has a wikilink to the note named `stem`: `[[stem]]`,
+/// `[[stem|alias]]`, `[[stem#heading]]` or `[[folder/stem.md|alias]]`.
+fn links_to(content: &str, stem: &str) -> bool {
+    content.split("[[").skip(1).any(|rest| {
+        let Some(end) = rest.find("]]") else { return false };
+        let target = rest[..end].split(['|', '#']).next().unwrap_or_default().trim();
+        let name = target.rsplit('/').next().unwrap_or(target);
+        name.strip_suffix(".md").unwrap_or(name) == stem
+    })
+}
+
+fn write_link(
     vault_root: &Path,
     daily_note_rel: &str,
     daily_template: Option<&str>,
@@ -166,6 +233,43 @@ mod tests {
         let manana = content.find("## 🔄 Mañana").unwrap();
         let link = content.find("[[2026-07-11-1000-reu|Reu]] (5m)").unwrap();
         assert!(log < link && link < manana);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn links_to_matches_the_note_by_any_link_form() {
+        let stem = "2026-12-02-1030-sync-roadmap";
+        for daily in [
+            "- 10:30 — [[2026-12-02-1030-sync-roadmap|Sync roadmap]] (30m)",
+            "ver [[2026-12-02-1030-sync-roadmap]]",
+            "ver [[2026-12-02-1030-sync-roadmap#Decisiones]]",
+            "ver [[journey/2026/12/semana-49/meetings/2026-12-02-1030-sync-roadmap.md|x]]",
+        ] {
+            assert!(links_to(daily, stem), "{daily}");
+        }
+        for daily in [
+            "",
+            "2026-12-02-1030-sync-roadmap sin corchetes",
+            "[[2026-12-02-1030-sync-roadmap-2|otra]]",
+            "[[2026-12-02-1030-sync-roadmap",
+        ] {
+            assert!(!links_to(daily, stem), "{daily}");
+        }
+    }
+
+    #[test]
+    fn append_once_writes_a_link_a_single_time() {
+        let dir = std::env::temp_dir().join(format!("stt-md-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = Local::now();
+        let first = append_meeting_link_once(&dir, "hoy.md", None, now, "Reu", "2026-12-02-1030-reu", 20)
+            .unwrap();
+        assert_eq!(first, Some(dir.join("hoy.md")));
+        let again = append_meeting_link_once(&dir, "hoy.md", None, now, "Reu", "2026-12-02-1030-reu", 20)
+            .unwrap();
+        assert_eq!(again, None);
+        let content = std::fs::read_to_string(dir.join("hoy.md")).unwrap();
+        assert_eq!(content.matches("[[2026-12-02-1030-reu|Reu]]").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

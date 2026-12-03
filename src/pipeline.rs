@@ -177,6 +177,11 @@ pub fn process(
                 vocab.wikilink_targets.len(),
                 areas.len()
             );
+            // The phone reads the vault's tags from this index; a stale one
+            // only costs it tags, so a failure here never fails the meeting.
+            if let Err(e) = vault::phone::publish_vocabulary(vault_root, &vocab) {
+                eprintln!("[stt-md] could not publish the vocabulary index: {e:#}");
+            }
 
             let prompt =
                 llm::prompts::build_summary_prompt(&transcript_text, &vocab, &areas, calendar_title);

@@ -89,7 +89,7 @@ pub fn scan_areas(vault_root: &Path, areas_dir: &str) -> Vec<String> {
     areas
 }
 
-fn is_excluded(path: &Path) -> bool {
+pub(crate) fn is_excluded(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.contains("/.git")
         || s.contains("/.obsidian")
@@ -99,7 +99,7 @@ fn is_excluded(path: &Path) -> bool {
         || s.contains("/9-archive")
 }
 
-fn extract_frontmatter(content: &str) -> Option<&str> {
+pub(crate) fn extract_frontmatter(content: &str) -> Option<&str> {
     let body = content.strip_prefix("---\n")?;
     let end = body.find("\n---")?;
     Some(&body[..end])
